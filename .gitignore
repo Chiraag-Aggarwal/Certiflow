@@ -23,3 +23,16 @@ previews/
 Thumbs.db
 Desktop.ini
 certiflow.properties
+
+# Android generated output and private app-signing identity
+mobile/build/
+mobile/.signing/
+mobile/node_modules/
+mobile/android/.gradle/
+mobile/android/local.properties
+releases/*.apk
+releases/*.apk.idsig
+releases/*.sha256
+*.jks
+*.keystore
+*.p12

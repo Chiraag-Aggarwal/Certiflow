@@ -1,0 +1,10 @@
+{
+  "name": "certiflow-mobile",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Certiflow Android client and local contract tests",
+  "scripts": {
+    "test": "node --test tests/api.test.mjs tests/ui.test.mjs"
+  }
+}
