@@ -41,11 +41,29 @@ after(async () => { await browser?.close(); await new Promise(resolve => server?
 
 function profile(role, overrides = {}) {
   return { id: ids.self, full_name: 'Local Account', email: 'account@example.invalid', role,
-    department: 'Computing', student_number: '', programme: '', bio: '', skills: '', website: '', identity_verified: false, ...overrides };
+    department: 'Computing', student_number: '', programme: '', bio: '', skills: '', website: '', identity_verified: false,
+    cgpa: null, graduation_year: null, discovery_enabled: false, ...overrides };
 }
 
-async function fixture(t, { role = 'STUDENT', founder = false, width = 390, malicious = false, capabilitiesFail = false } = {}) {
+async function fixture(t, { role = 'STUDENT', founder = false, width = 390, malicious = false, capabilitiesFail = false,
+  nativeSession = false, savedSession = null, updateState = null } = {}) {
   const context = await browser.newContext({ viewport: { width, height: 844 }, reducedMotion: 'reduce' });
+  // Native bridges are synchronous JavaScript interfaces. Keep test credentials in
+  // the bridge fixture, never browser storage, and never contact a real updater.
+  await context.addInitScript(({ nativeSession, savedSession, updateState }) => {
+    window.__bridge = { saved: savedSession, saves: [], clears: 0, updateCalls: [] };
+    if (nativeSession) window.CertiflowSession = {
+      loadSession: () => window.__bridge.saved ? JSON.stringify(window.__bridge.saved) : '',
+      saveSession: value => { window.__bridge.saved = JSON.parse(value); window.__bridge.saves.push(window.__bridge.saved); return true; },
+      clearSession: () => { window.__bridge.saved = null; window.__bridge.clears++; return true; }
+    };
+    if (updateState) window.CertiflowUpdates = {
+      state: () => JSON.stringify(updateState),
+      check: manual => window.__bridge.updateCalls.push(['check', manual]),
+      download: () => window.__bridge.updateCalls.push(['download']),
+      install: () => window.__bridge.updateCalls.push(['install'])
+    };
+  }, { nativeSession, savedSession, updateState });
   const page = await context.newPage();
   const calls = [];
   const errors = [];
@@ -55,6 +73,13 @@ async function fixture(t, { role = 'STUDENT', founder = false, width = 390, mali
   const ownerId = ['TEACHER', 'ADMIN'].includes(role) ? ids.student : ids.self;
   const teacher = profile('TEACHER', { id: ids.teacher, full_name: 'Local Teacher', email: 'teacher@example.invalid' });
   const student = profile('STUDENT', { id: ids.student, full_name: 'Local Student', email: 'student@example.invalid' });
+  const discoveryStudents = [
+    { id: ids.student, full_name: 'Asha Research', department: 'Computing', programme: 'BSc', skills: 'Java, research', bio: 'Building useful tools.', website: '', cgpa: 9.4, graduation_year: 2027, identity_verified: true, shared_count: 1 },
+    { id: ids.project, full_name: 'Boundary Student', department: 'Computing', programme: 'BSc', skills: 'Java', bio: '', website: '', cgpa: 9, graduation_year: 2027, identity_verified: true, shared_count: 1 },
+    { id: ids.request, full_name: 'No Grade Student', department: 'Computing', programme: 'BSc', skills: 'Java', bio: '', website: '', cgpa: null, graduation_year: 2027, identity_verified: false, shared_count: 0 },
+    { id: ids.message, full_name: 'Zara Designer', department: 'Design', programme: 'BA', skills: 'Illustration', bio: '', website: '', cgpa: 9.7, graduation_year: 2028, identity_verified: false, shared_count: 0 }
+  ];
+  const communityShare = { id: ids.share, token: ids.share, source_kind: 'PROJECT', title: 'Community project', summary: 'Owner-approved summary', display_name: 'Public author', link: '', audience: 'BOTH', category: 'Project', status: '', published_at: timestamp, files: [] };
   let projects = [{ id: ids.project, student_id: ownerId, title: malicious ? '<img src=x onerror="window.__xss=1">' : 'Research notebook',
     kind: 'Project', description: 'Private project description', link: '', recipient_id: ids.teacher, created_at: timestamp }];
   let requests = [{ id: ids.request, student_id: ownerId, student_name: 'Local Student', type: 'Internship',
@@ -106,7 +131,20 @@ async function fixture(t, { role = 'STUDENT', founder = false, width = 390, mali
     if (endpoint === '/rest/v1/private_remarks') return reply([{ id: ids.share, student_id: ownerId, author_id: ids.teacher, author_name: 'Local Teacher', body: 'PRIVATE REMARK', created_at: timestamp }]);
     if (endpoint.endsWith('/rpc/get_own_share')) return reply(null);
     if (endpoint.endsWith('/rpc/publish_share')) return reply({ id: ids.share, token: ids.share, title: body.public_title, display_name: body.public_author, summary: body.public_summary, source_kind: body.source_kind, audience: body.audience, files: [] });
-    if (endpoint.endsWith('/rpc/community_shares')) return reply([{ id: ids.share, token: ids.share, source_kind: 'PROJECT', title: 'Community project', summary: 'Owner-approved summary', display_name: 'Public author', link: '', audience: 'BOTH', category: 'Project', status: '', published_at: timestamp, files: [] }]);
+    if (endpoint.endsWith('/rpc/community_shares')) return reply([communityShare]);
+    if (endpoint.endsWith('/rpc/search_students')) {
+      const contains = (value, filter) => !filter || String(value || '').toLowerCase().includes(filter.trim().toLowerCase());
+      const rows = discoveryStudents.filter(row => contains([row.full_name, row.department, row.programme, row.skills].join(' '), body.search_text)
+        && (body.minimum_cgpa == null || row.cgpa != null && row.cgpa > body.minimum_cgpa)
+        && (body.maximum_cgpa == null || row.cgpa != null && row.cgpa <= body.maximum_cgpa)
+        && contains(row.department, body.department_filter) && contains(row.programme, body.programme_filter)
+        && contains(row.skills, body.skill_filter) && (body.graduation_year_filter == null || row.graduation_year === body.graduation_year_filter)
+        && (!body.verified_only || row.identity_verified) && (!body.has_shared_work || row.shared_count > 0));
+      rows.sort((a, b) => body.sort_by === 'cgpa_desc' ? (b.cgpa ?? -1) - (a.cgpa ?? -1)
+        : body.sort_by === 'cgpa_asc' ? (a.cgpa ?? 11) - (b.cgpa ?? 11) : a.full_name.localeCompare(b.full_name));
+      return reply({ students: rows.slice(body.page_offset, body.page_offset + body.page_size), total: rows.length });
+    }
+    if (endpoint.endsWith('/rpc/student_shared_work')) return reply({ shares: body.student_id === ids.student ? [communityShare] : [], total: body.student_id === ids.student ? 1 : 0 });
     if (endpoint.endsWith('/rpc/chat_inbox')) return reply([{ contact_id: ids.teacher, full_name: teacher.full_name, role: 'TEACHER', department: teacher.department, last_message: 'Teacher response', last_sent_at: timestamp, unread_count: 1, can_send: true }]);
     if (endpoint.endsWith('/rpc/chat_history')) return reply(body.before_id ? [] : messages.slice().reverse());
     if (endpoint.endsWith('/rpc/mark_messages_read')) return reply(null);
@@ -297,7 +335,10 @@ test('profile edits save real fields without changing email or account privilege
   await f.page.getByRole('heading', { name: 'Updated Local Name', exact: true }).waitFor();
   const sent = f.calls.find(call => call.path === '/rest/v1/profiles' && call.method === 'PATCH').body;
   assert.equal(sent.bio, 'Learning environmental science.');
-  assert.deepEqual(Object.keys(sent).sort(), ['bio', 'department', 'full_name', 'programme', 'skills', 'student_number', 'website']);
+  assert.deepEqual(Object.keys(sent).sort(), ['bio', 'cgpa', 'department', 'discovery_enabled', 'full_name', 'graduation_year', 'programme', 'skills', 'student_number', 'website']);
+  assert.equal(sent.cgpa, null);
+  assert.equal(sent.graduation_year, null);
+  assert.equal(sent.discovery_enabled, false);
   assert.equal(f.account.role, 'STUDENT');
   assert.equal(f.account.email, 'account@example.invalid');
   await f.page.getByRole('progressbar', { name: 'Profile completeness 100 percent', exact: true }).waitFor();
@@ -372,6 +413,158 @@ test('Android Back returns from account creation to sign in before leaving the a
   await f.page.getByRole('button', { name: 'Sign in', exact: true }).waitFor();
   assert.equal(await f.page.getByLabel('Email address', { exact: true }).inputValue(), 'back-test@example.invalid');
   assert.equal(await f.page.evaluate(() => window.certiflowBack()), false);
+});
+
+test('discovery combines academic filters, preserves edits and clears them without losing search', async t => {
+  const f = await fixture(t, { role: 'VIEWER' });
+  const page = f.page;
+  await login(page);
+  await page.getByRole('heading', { name: 'Discover your next connection.', exact: true }).waitFor();
+  await page.getByRole('heading', { name: '4 students found', exact: true }).waitFor();
+  await page.getByRole('button', { name: 'Filter students', exact: true }).click();
+  await page.getByLabel('CGPA above', { exact: false }).fill('9');
+  await page.getByLabel('CGPA up to', { exact: true }).fill('9.5');
+  await page.getByLabel('Department contains', { exact: true }).fill('comput');
+  await page.getByLabel('Programme contains', { exact: true }).fill('bsc');
+  await page.getByLabel('Skill or interest', { exact: true }).fill('java');
+  await page.getByLabel('Graduation year', { exact: true }).fill('2027');
+  await page.locator('#modal [name=sort_by]').selectOption('cgpa_desc');
+  await page.locator('#modal [name=verified_only]').check();
+  await page.locator('#modal [name=has_shared_work]').check();
+  await page.getByRole('button', { name: 'Apply filters', exact: true }).click();
+  await page.getByRole('heading', { name: '1 student found', exact: true }).waitFor();
+  assert.deepEqual(await page.locator('.student-result h3').allTextContents(), ['Asha Research']);
+  const sent = f.calls.filter(call => call.path.endsWith('/rpc/search_students')).at(-1).body;
+  assert.deepEqual(sent, { search_text: '', minimum_cgpa: 9, maximum_cgpa: 9.5, department_filter: 'comput',
+    programme_filter: 'bsc', skill_filter: 'java', graduation_year_filter: 2027, verified_only: true,
+    has_shared_work: true, sort_by: 'cgpa_desc', page_size: 30, page_offset: 0 });
+  await page.getByRole('button', { name: 'Filter students', exact: true }).click();
+  assert.equal(await page.locator('#modal [name=minimum_cgpa]').inputValue(), '9');
+  assert.equal(await page.locator('#modal [name=verified_only]').isChecked(), true);
+  await page.locator('#modal [name=maximum_cgpa]').fill('8');
+  await page.getByRole('button', { name: 'Apply filters', exact: true }).click();
+  await page.getByRole('alert').filter({ hasText: 'Maximum CGPA must be greater' }).waitFor();
+  assert.equal(f.calls.filter(call => call.path.endsWith('/rpc/search_students')).length, 2, 'Invalid filters stay in the form without a request');
+  await page.getByRole('button', { name: 'Reset fields', exact: true }).click();
+  assert.equal(await page.locator('#modal [name=minimum_cgpa]').inputValue(), '');
+  assert.equal(await page.locator('#modal [name=verified_only]').isChecked(), false);
+  assert.equal(await page.locator('#modal [name=sort_by]').inputValue(), 'name');
+  await page.locator('#modal [name=minimum_cgpa]').fill('9');
+  await page.getByRole('button', { name: 'Apply filters', exact: true }).click();
+  await page.getByRole('heading', { name: '2 students found', exact: true }).waitFor();
+  assert.deepEqual(await page.locator('.student-result h3').allTextContents(), ['Asha Research', 'Zara Designer']);
+  await page.getByRole('searchbox', { name: 'Search students', exact: true }).fill('Boundary');
+  await page.getByRole('heading', { name: '0 students found', exact: true }).waitFor();
+  await page.getByRole('button', { name: 'Clear filters', exact: true }).click();
+  await page.getByRole('heading', { name: '1 student found', exact: true }).waitFor();
+  assert.equal(await page.getByRole('searchbox', { name: 'Search students', exact: true }).inputValue(), 'Boundary');
+  assert.deepEqual(await page.locator('.student-result h3').allTextContents(), ['Boundary Student']);
+  await assertFits(page);
+});
+
+test('discovery profiles open only shared previews and both discovery tabs remain reachable', async t => {
+  const f = await fixture(t, { role: 'VIEWER' });
+  const page = f.page;
+  await login(page);
+  const card = page.locator('.student-result').filter({ hasText: 'Asha Research' });
+  await card.getByRole('button', { name: 'View profile', exact: true }).click();
+  await page.getByRole('dialog').getByRole('heading', { name: 'Community project', exact: true }).waitFor();
+  assert.deepEqual(f.calls.find(call => call.path.endsWith('/rpc/student_shared_work')).body,
+    { student_id: ids.student, page_size: 20, page_offset: 0 });
+  assert.doesNotMatch(await page.getByRole('dialog').textContent(), /PRIVATE REMARK|PRIVATE NOC REASON|example.invalid|Institution ID/);
+  await page.getByRole('button', { name: 'Explore work', exact: true }).click();
+  await page.getByRole('dialog').getByText('Owner-approved summary', { exact: true }).waitFor();
+  await page.getByRole('button', { name: 'Close dialog', exact: true }).click();
+  await page.getByRole('button', { name: 'Shared work', exact: true }).click();
+  await page.getByRole('heading', { name: 'Good work deserves a spotlight.', exact: true }).waitFor();
+  await page.getByRole('button', { name: 'Students', exact: true }).click();
+  await page.getByRole('heading', { name: '4 students found', exact: true }).waitFor();
+});
+
+test('academic profile edits save numbers and explicit opt-in, then clear both back to null', async t => {
+  const f = await fixture(t);
+  const page = f.page;
+  await login(page);
+  await menu(page, 'My profile');
+  assert.equal(await page.locator('[name=discovery_enabled]').isChecked(), false);
+  await page.locator('[name=cgpa]').fill('9.25');
+  await page.locator('[name=graduation_year]').fill('2027');
+  await page.locator('[name=discovery_enabled]').check();
+  await page.getByRole('button', { name: 'Save profile', exact: true }).click();
+  await page.getByText('Your profile has been updated.', { exact: true }).waitFor();
+  await page.locator('#profile-form [name=cgpa]').waitFor();
+  assert.equal(f.account.cgpa, 9.25);
+  assert.equal(f.account.graduation_year, 2027);
+  assert.equal(f.account.discovery_enabled, true);
+  await page.locator('[name=cgpa]').fill('');
+  await page.locator('[name=graduation_year]').fill('');
+  await page.locator('[name=discovery_enabled]').uncheck();
+  await page.getByRole('button', { name: 'Save profile', exact: true }).click();
+  await page.waitForFunction(() => document.querySelector('#profile-form [name=cgpa]')?.value === '' && !document.querySelector('#profile-form [name=discovery_enabled]')?.checked);
+  const sent = f.calls.filter(call => call.path === '/rest/v1/profiles' && call.method === 'PATCH').at(-1).body;
+  assert.equal(sent.cgpa, null);
+  assert.equal(sent.graduation_year, null);
+  assert.equal(sent.discovery_enabled, false);
+  assert.equal(Object.hasOwn(sent, 'role'), false);
+});
+
+test('native remember option stores only the renewable credential and sign-out removes it', async t => {
+  const f = await fixture(t, { nativeSession: true });
+  const page = f.page;
+  assert.equal(await page.locator('[name=remember_device]').isChecked(), true);
+  await login(page);
+  const saved = await page.evaluate(() => window.__bridge.saved);
+  assert.deepEqual(saved, { version: 1, project: BACKEND, subject: ids.self, refresh_token: 'fixture-refresh' });
+  assert.doesNotMatch(await page.evaluate(() => JSON.stringify({ ...localStorage })), /fixture-access|fixture-refresh|local-test-password/);
+  await page.getByRole('button', { name: 'Open menu', exact: true }).click();
+  await page.getByRole('button', { name: 'Sign out', exact: true }).click();
+  await page.getByRole('button', { name: 'Sign in', exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => window.__bridge.saved), null);
+  await page.locator('[name=remember_device]').uncheck();
+  await login(page);
+  assert.equal(await page.evaluate(() => window.__bridge.saved), null);
+});
+
+test('saved native sign-in restores through refresh and routes by the current server role', async t => {
+  const f = await fixture(t, { role: 'VIEWER', nativeSession: true,
+    savedSession: { version: 1, project: BACKEND, subject: ids.self, refresh_token: 'previous-device-refresh' } });
+  await f.page.getByRole('heading', { name: 'Discover your next connection.', exact: true }).waitFor();
+  const token = f.calls.find(call => call.path === '/auth/v1/token');
+  assert.equal(token.query.get('grant_type'), 'refresh_token');
+  assert.deepEqual(token.body, { refresh_token: 'previous-device-refresh' });
+  assert.equal(f.calls.some(call => call.query.get('grant_type') === 'password'), false);
+  assert.equal(await f.page.evaluate(() => window.__bridge.saved.refresh_token), 'fixture-refresh');
+});
+
+test('Android update banner supports defer, download progress and install without network access', async t => {
+  const current = { status: 'available', currentVersion: '1.0.0', newVersion: '1.1.0', message: 'An update is available.', progress: -1 };
+  const f = await fixture(t, { updateState: current });
+  const page = f.page;
+  const banner = page.locator('.update-banner');
+  await banner.getByRole('button', { name: 'Later', exact: true }).click();
+  assert.equal(await banner.isVisible(), false);
+  await page.evaluate(next => dispatchEvent(new CustomEvent('certiflow:update', { detail: next })), current);
+  assert.equal(await banner.isVisible(), false, 'A deferred version stays hidden for this launch');
+  const next = { ...current, newVersion: '1.2.0' };
+  await page.evaluate(next => dispatchEvent(new CustomEvent('certiflow:update', { detail: next })), next);
+  await banner.getByRole('button', { name: 'Download update', exact: true }).click();
+  await page.evaluate(next => dispatchEvent(new CustomEvent('certiflow:update', { detail: { ...next, status: 'downloading', message: 'Downloading.', progress: 42 } })), next);
+  assert.match(await banner.textContent(), /42%/);
+  assert.equal(await banner.getByRole('button').count(), 0);
+  await page.evaluate(next => dispatchEvent(new CustomEvent('certiflow:update', { detail: { ...next, status: 'permission', message: 'Allow Android to install this update.' } })), next);
+  await banner.getByRole('button', { name: 'Install update', exact: true }).click();
+  assert.deepEqual(await page.evaluate(() => window.__bridge.updateCalls), [['check', false], ['download'], ['install']]);
+  await login(page);
+  await menu(page, 'Appearance & chat');
+  await page.evaluate(() => dispatchEvent(new CustomEvent('certiflow:update', { detail: { status: 'current', currentVersion: '1.2.0', newVersion: '', message: 'You are up to date.' } })));
+  assert.equal(await banner.isVisible(), false);
+  await page.locator('#update-settings').getByRole('button', { name: 'Check for updates', exact: true }).click();
+  assert.deepEqual((await page.evaluate(() => window.__bridge.updateCalls)).at(-1), ['check', true]);
+  await page.evaluate(() => dispatchEvent(new CustomEvent('certiflow:update', { detail: { status: 'error', currentVersion: '1.2.0', newVersion: '', message: '<img src=x onerror="window.__xss=1">' } })));
+  assert.match(await page.locator('#update-settings').textContent(), /<img src=x/);
+  assert.equal(await page.locator('#update-settings img').count(), 0);
+  assert.equal(await page.evaluate(() => window.__xss), undefined);
+  await assertFits(page);
 });
 
 for (const width of [320, 390, 768]) {

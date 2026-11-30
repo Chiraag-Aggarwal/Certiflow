@@ -53,7 +53,7 @@ public class App extends Application {
             try (var icon = App.class.getResourceAsStream("/app-icon.png")) {
                 if (icon != null) stage.getIcons().add(new Image(icon));
             }
-            showOptionView();
+            show(new LoginView("", true).getView());
             stage.setMaximized(true);
             stage.show();
             stage.setFullScreenExitHint("Press Esc to leave full screen. Press F11 to switch back.");
@@ -114,7 +114,14 @@ public class App extends Application {
         resetNavigation();
         showHome();
     }
-    public static void logout() { currentUser = null; Background.execute(() -> data.logout()); showOptionView(); }
+    public static void logout() {
+        currentUser = null;
+        String warning = null;
+        try { data.forgetSavedSession(); } catch (RuntimeException ex) { warning = ex.getMessage(); }
+        Background.execute(() -> { try { data.logout(); } catch (RuntimeException ignored) { /* UI already reported storage failure. */ } });
+        showOptionView();
+        if (warning != null) Ui.error(warning);
+    }
     public static void showOptionView() { currentUser = null; resetNavigation(); show(new LoginView().getView()); }
     public static void showLoginView(String role, String email) { show(new LoginView(email).getView()); }
     public static void showAccountView(String mode, String role) { show(new AccountView(mode, role).getView()); }

@@ -4,6 +4,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import javafx.scene.control.Label;
+import javafx.scene.control.Button;
 import javafx.scene.control.TextField;
 import javafx.scene.layout.GridPane;
 import javafx.scene.layout.HBox;
@@ -16,6 +17,8 @@ public class TeacherStudentListView {
     private final TextField search = new TextField();
     private final Label count = Ui.muted("");
     private final GridPane students = Ui.grid(2, 350);
+    private StudentFilters filters=StudentFilters.NONE;
+    private final Button filterButton=Ui.secondary("Filters",()->StudentFilterDialog.show(filters,false,value->{filters=value;refresh();}));
 
     public TeacherStudentListView() {
         search.setPromptText("Search students by name, ID or department");
@@ -24,10 +27,12 @@ public class TeacherStudentListView {
         search.setAccessibleText("Search the student roster");
         students.setId("student-card-grid");
         search.textProperty().addListener((observable, before, after) -> refresh());
-        VBox filters = Ui.card(PageComponents.section("students", "Find a student", "Browse registered students and the application records available to you."),
-                search, count);
-        filters.getStyleClass().add("review-filter");
-        view = Ui.page("Student roster", "Students", filters, students);
+        filterButton.setId("student-roster-filters");filterButton.getStyleClass().add("student-filter-button");
+        HBox.setHgrow(search,Priority.ALWAYS);HBox searchRow=new HBox(10,filterButton,search);searchRow.setMinWidth(0);
+        VBox tools = Ui.card(PageComponents.section("students", "Find a student", "Browse registered students and the application records available to you."),
+                searchRow,Ui.secondary("Clear filters",()->{filters=StudentFilters.NONE;search.clear();refresh();}), count);
+        tools.getStyleClass().add("review-filter");
+        view = Ui.page("Student roster", "Students", tools, students);
         refresh();
     }
 
@@ -35,10 +40,16 @@ public class TeacherStudentListView {
         String query = search.getText().strip().toLowerCase(Locale.ROOT);
         List<AppData.User> roster = App.data().users().stream()
                 .filter(user -> user.role() == AppData.Role.STUDENT).toList();
+        Comparator<AppData.User> order=switch(filters.sortBy()) {
+            case "cgpa_desc" -> Comparator.comparing(AppData.User::cgpa,Comparator.nullsLast(Comparator.reverseOrder()));
+            case "cgpa_asc" -> Comparator.comparing(AppData.User::cgpa,Comparator.nullsLast(Comparator.naturalOrder()));
+            default -> Comparator.comparing(AppData.User::name,String.CASE_INSENSITIVE_ORDER);
+        };
         List<AppData.User> visible = roster.stream()
-                .filter(user -> (user.name() + " " + user.displayId() + " " + user.department() + " " + user.email())
+                .filter(user -> (user.name() + " " + user.displayId() + " " + user.department() + " " + user.email()+" "+user.programme()+" "+user.skills())
                         .toLowerCase(Locale.ROOT).contains(query))
-                .sorted(Comparator.comparing(AppData.User::name, String.CASE_INSENSITIVE_ORDER)).toList();
+                .filter(user->filters.matches(user,false)).sorted(order.thenComparing(AppData.User::id)).toList();
+        filterButton.setText(filters.activeCount()==0?"Filters":"Filters ("+filters.activeCount()+")");
         count.setText("Showing " + visible.size() + " of " + roster.size() + " students");
         students.getChildren().clear();
         for (AppData.User student : visible) {
@@ -53,6 +64,7 @@ public class TeacherStudentListView {
             name.setMinWidth(0); HBox.setHgrow(name, Priority.ALWAYS);
             VBox card = Ui.card(Ui.row(avatar, name),
                     Ui.muted("Student ID · " + student.displayId()),
+                    Ui.muted(student.cgpa()==null?"CGPA not added":"CGPA · "+student.cgpa().stripTrailingZeros().toPlainString()+" / 10 · self-reported"),
                     PageComponents.tag(student.identityVerified() ? "Identity checked" : "Self-reported identity",
                             student.identityVerified() ? "review-good" : "review-route"),
                     Ui.text(requests.size() + " accessible applications"),

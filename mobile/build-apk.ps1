@@ -21,7 +21,10 @@ foreach ($path in @($platformJar, (Join-Path $toolRoot 'aapt2.exe'), (Join-Path 
 if (-not $SkipTests) {
     $node = Get-Command node -ErrorAction SilentlyContinue
     if (-not $node) { throw 'Put Node.js 22+ on PATH to run tests, or use -SkipTests after running the tests separately.' }
-    Invoke-Checked $node.Source @('--test', (Join-Path $mobileRoot 'tests\api.test.mjs'), (Join-Path $mobileRoot 'tests\ui.test.mjs'))
+    # Resolve paths explicitly: Windows shells do not expand Node's test globs.
+    $testFiles = @(Get-ChildItem -LiteralPath (Join-Path $mobileRoot 'tests') -Filter '*.test.mjs' -File | Sort-Object Name | ForEach-Object FullName)
+    Invoke-Checked $node.Source (@('--test') + $testFiles)
+    Invoke-Checked (Get-Process -Id $PID).Path @('-NoProfile', '-File', (Join-Path $mobileRoot 'tests\publish-release.test.ps1'))
 }
 # Remove only generated packaging inputs, so deleted sources cannot survive in later APKs.
 # Keep test screenshots/logs, the desktop project, and the signing identity intact.

@@ -1,10 +1,34 @@
 # Supabase setup
 
-Use a free Supabase PostgreSQL project. Apply the numbered migrations `001_initial.sql` through `009_private_remarks.sql` in order, each once. For an existing project, apply only the migrations not already installed. Migrations run inside transactions and preserve existing accounts, requests, documents, and messages. They create no sample data.
+Use a free Supabase PostgreSQL project. Apply the numbered migrations `001_initial.sql` through `010_student_discovery.sql` in order, each once. For an existing project, apply only the migrations not already installed. Migrations run inside transactions and preserve existing accounts, requests, documents, and messages. They create no sample data.
 
 Migration 009 adds `private_remarks` for NOCs and portfolio entries. The `add_private_remark` RPC derives the recipient from the source and the sender from the verified current account. Only administrators or staff authorized to review that source can write. Row-level security permits reads by the verified student recipient, verified staff sender, and verified administrators; viewers, unrelated students, other teachers and anonymous visitors are excluded. Direct insert/update/delete privileges are not granted. Source deletion removes its associated remarks; remarks are separate from the NOC decision note. They are not selected into any publication payload.
 
 Run `verify_private_remarks.sql` after migration 009 as the database owner. It checks source authorization, sender identity, content validation, recipient-only visibility, staff and viewer boundaries, changed roles, unverified accounts, direct-write denial, and public/community payload isolation. Every fixture and publication is rolled back; it sends no emails or real remarks.
+
+## Student discovery and filters
+
+Migration 010 adds optional `cgpa` (0–10, two decimal places), optional `graduation_year` (2000–2100), and `discovery_enabled` (false by default). Students explicitly enable discovery in their profile; existing profiles remain private until they opt in. CGPA, skills and other profile claims are self-reported. The institutional identity badge verifies identity, not grades or achievements.
+
+`search_students` is available to every email-verified, signed-in Student, Viewer, Teacher and Admin. It returns only opted-in, email-verified students and a curated projection of their profile. Its JSON result is `{ "students": [...], "total": 0 }`; each student contains ID, full name, department, programme, skills, biography, website, CGPA, graduation year, institutional identity flag and the count of COMMUNITY/BOTH publications. It excludes account email, institution ID, private NOC reasons and decisions, recipients, messages and remarks. Existing raw profile RLS and staff privileges are unchanged.
+
+Search parameters and defaults:
+
+| Parameter | Meaning |
+| --- | --- |
+| `search_text = ''` | Literal, case-insensitive substring across public name, department, programme, skills and biography; at most 200 characters |
+| `minimum_cgpa = null` | CGPA strictly **above** this value; above 9 excludes 9.00 |
+| `maximum_cgpa = null` | CGPA at or below this value |
+| `department_filter`, `programme_filter`, `skill_filter = ''` | Literal, case-insensitive substring; whitespace at the ends is ignored |
+| `graduation_year_filter = null` | Exact graduation year |
+| `verified_only = false` | Institutional identity verified; not grade verification |
+| `has_shared_work = false` | At least one COMMUNITY/BOTH publication |
+| `sort_by = 'name'` | `name`, `cgpa_desc`, `cgpa_asc` or `recent`; unknown CGPA sorts last |
+| `page_size = 30`, `page_offset = 0` | 1–50 rows per page; offset 0–100000; total count includes all matches |
+
+Unknown CGPA is retained in unfiltered results and excluded when a CGPA bound is applied. SQL wildcard characters are treated as literal text. `student_shared_work(student_id, page_size = 20, page_offset = 0)` returns `{ "shares": [...], "total": 0 }` using the existing safe publication payload, limited to COMMUNITY/BOTH publications belonging to a currently discoverable student. Link-only and unpublished entries remain excluded. Opt-out, email unconfirmation and role changes immediately remove the directory entry and this association with shared work. Opting out of the directory does not unpublish a separately shared preview; that remains controlled by its existing sharing settings.
+
+After applying 010, run `verify_student_discovery.sql` as the database owner. It checks default privacy, every caller role, anonymous/unverified denial, raw profile isolation, exact CGPA boundaries, combined filters, literal text, sorting, pagination, role changes and immediate opt-out. All fixture accounts, profile edits, NOCs and publications roll back; no email or physical file is created.
 
 ## First administrator
 

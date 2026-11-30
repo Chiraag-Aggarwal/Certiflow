@@ -2,7 +2,7 @@
 
 A Java 17 / JavaFX desktop app and Android client for student portfolios, NOC approvals, private feedback and conversations. Recruiters and other viewers can explore work that students choose to share. Supabase provides PostgreSQL, authentication and file storage.
 
-For Android, [download the signed APK](https://github.com/Chiraag-Aggarwal/Certiflow/releases/download/android-v1.0.0/Certiflow-Android-1.0.0.apk) or open the [Android release page](https://github.com/Chiraag-Aggarwal/Certiflow/releases/tag/android-v1.0.0). You can share either link. A local copy is in `releases/` on the prepared PC. See [Android installation and source guide](mobile/README.md) for supported devices, build instructions and the mobile code map. Both clients use the same accounts and database.
+For Android, [download the signed APK](https://github.com/Chiraag-Aggarwal/Certiflow/releases/download/android-v1.1.0/Certiflow-Android-1.1.0.apk) or open the [Android release page](https://github.com/Chiraag-Aggarwal/Certiflow/releases/latest). You can share either link. A local copy is in `releases/` on the prepared PC. See [Android installation and source guide](mobile/README.md) for supported devices, build instructions and the mobile code map. Both clients use the same accounts and database.
 
 ## Open the app
 

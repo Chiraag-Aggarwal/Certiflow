@@ -1,6 +1,8 @@
 import { api, REQUEST_TYPES, PROJECT_KINDS } from './api.js';
+import { createStudentDiscovery } from './student-discovery.js';
+import { startUpdates } from './updates.js';
 
-// All account data stays in memory. Only appearance and chat preferences use local storage.
+// Browser storage holds appearance and chat preferences. The native vault handles remembered sign-in.
 const root = document.querySelector('#app');
 const modal = document.querySelector('#modal');
 const actions = new Map();
@@ -46,7 +48,7 @@ function button(label, fn, classes = '', symbol = '') { return `<button type="bu
 function iconButton(label, fn, symbol) { return `<button type="button" class="icon-button" aria-label="${esc(label)}" ${action(fn)}>${icon(symbol)}</button>`; }
 function textButton(label, fn) { return `<button type="button" class="text-button" ${action(fn)}>${esc(label)}</button>`; }
 function field(label, name, value = '', opts = {}) {
-  const attrs = `name="${esc(name)}" id="field-${esc(name)}" ${opts.required ? 'required' : ''} ${opts.max ? `maxlength="${opts.max}"` : ''} ${opts.min ? `minlength="${opts.min}"` : ''} ${opts.autocomplete ? `autocomplete="${esc(opts.autocomplete)}"` : ''}`;
+  const attrs = `name="${esc(name)}" id="field-${esc(name)}" ${opts.required ? 'required' : ''} ${opts.max ? `maxlength="${opts.max}"` : ''} ${opts.min ? `minlength="${opts.min}"` : ''} ${opts.numberMin !== undefined ? `min="${opts.numberMin}"` : ''} ${opts.numberMax !== undefined ? `max="${opts.numberMax}"` : ''} ${opts.step ? `step="${opts.step}"` : ''} ${opts.autocomplete ? `autocomplete="${esc(opts.autocomplete)}"` : ''}`;
   let input;
   if (opts.options) input = `<select ${attrs}>${opts.options.map(o => { const [v, l] = Array.isArray(o) ? o : [o, o]; return `<option value="${esc(v)}" ${String(v) === String(value ?? '') ? 'selected' : ''}>${esc(l)}</option>`; }).join('')}</select>`;
   else if (opts.area) input = `<textarea ${attrs} rows="${opts.rows || 4}" placeholder="${esc(opts.placeholder || '')}">${esc(value)}</textarea>`;
@@ -61,6 +63,7 @@ function readSettings(id = 'guest') { try { return JSON.parse(localStorage.getIt
 function saveSettings() { try { localStorage.setItem('certiflow.preferences.' + (state.user?.id || 'guest'), JSON.stringify(state.settings)); } catch { /* Storage can be unavailable; in-memory preferences still work. */ } applyAppearance(); }
 function applyAppearance() { document.documentElement.dataset.palette = state.settings.palette || 'forest'; document.documentElement.dataset.dark = String(!!state.settings.dark); }
 function clearPrivateState() {
+  studentDiscovery.clear();
   clearInterval(pollTimer); navigationVersion++; modalVersion++; state.user = null; state.history = []; state.chat = null; state.drawer = false;
   for (const key of ['requests', 'projects', 'attachments', 'contacts', 'profiles', 'shares', 'inbox']) state[key] = [];
   state.drafts.clear(); state.canManageAdmins = false; state.capabilitiesLoaded = false; if (modal.open) modal.close(); modal.replaceChildren();
@@ -95,6 +98,7 @@ function renderAuth(mode = 'login', email = '') {
   const titles = { login: ['Your next chapter starts here.', 'Keep your work, applications and campus conversations in one thoughtful space.'], signup: ['Make room for your ambitions.', 'Create your account. Your institution assigns staff access separately.'], verify: ['Check your inbox.', 'Enter the email verification code here to finish creating your account.'], recover: ['Let’s get you back in.', 'We’ll send a recovery code to your verified email address.'], reset: ['A fresh start.', 'Enter the recovery code from your inbox and choose a new password.'] };
   let fields = field('Email address', 'email', email, { type: 'email', required: true, max: 254, autocomplete: 'email' });
   if (mode === 'login') fields += field('Password', 'password', '', { type: 'password', required: true, max: 128, autocomplete: 'current-password' });
+  if (mode === 'login' && api.canRememberSession) fields += check('Keep me signed in on this device', 'remember_device', true, 'Turn this off on a shared device. Sign out to forget this account.');
   if (mode === 'signup') fields = field('Full name', 'full_name', '', { required: true, max: 120, autocomplete: 'name' }) + fields + field('I’m joining as', 'account_type', 'STUDENT', { options: [['STUDENT', 'Student'], ['VIEWER', 'Recruiter / Viewer']] }) + field('Department / organisation', 'department', '', { max: 120, help: 'Required for students. Optional for recruiters and viewers.' }) + field('Student / staff ID (optional)', 'student_number', '', { max: 80, help: 'Leave this blank if your institution hasn’t given you an ID.' }) + field('Create a password', 'password', '', { type: 'password', required: true, min: 12, max: 128, autocomplete: 'new-password', help: 'Use 12–128 characters.' });
   if (['verify', 'reset'].includes(mode)) fields += field('Email verification code', 'code', '', { required: true, max: 12, autocomplete: 'one-time-code', inputmode: 'numeric', help: 'Use the latest code sent to this email.' });
   if (mode === 'reset') fields += field('New password', 'password', '', { type: 'password', required: true, min: 12, max: 128, autocomplete: 'new-password', help: 'Use 12–128 characters.' });
@@ -104,9 +108,13 @@ function renderAuth(mode = 'login', email = '') {
   const extra = document.querySelector('#auth-extra');
   if (mode === 'login') extra.innerHTML = textButton('Create an account', () => renderAuth('signup', currentEmail())) + textButton('Verify email / resend code', () => renderAuth('verify', currentEmail())) + textButton('Forgot password?', () => renderAuth('recover', currentEmail()));
   else extra.innerHTML = (mode === 'verify' ? textButton('Send a new code', node => perform(node, async () => { await api.resend(currentEmail()); notify('A new verification code has been requested. Check your inbox.'); }, document.querySelector('.form-error'))) : '') + (mode === 'reset' ? textButton('Send another recovery code', node => perform(node, async () => { await api.recover(currentEmail()); notify('Check your inbox for the recovery code.'); }, document.querySelector('.form-error'))) : '') + (mode === 'signup' ? textButton('Already have a code? Verify email', () => renderAuth('verify', currentEmail())) : '') + textButton('Back to sign in', () => renderAuth('login', currentEmail()));
+  if (mode === 'login' && updates) extra.insertAdjacentHTML('beforeend', textButton('App updates', () => {
+    openModal('App updates', '<section id="update-settings"></section>');
+    updates.settings();
+  }));
   bindForm('auth-form', async values => {
     const version = navigationVersion;
-    if (mode === 'login') { const profile = await api.login(values.email, values.password); if (version !== navigationVersion) return; state.user = profile; state.settings = readSettings(profile.id); applyAppearance(); state.history = []; await go(profile.role === 'VIEWER' ? 'discover' : 'home', false); }
+    if (mode === 'login') { const profile = await api.login(values.email, values.password, { remember: !!values.remember_device }); if (version === navigationVersion) await enterWorkspace(profile); }
     if (mode === 'signup') { await api.signup(values); if (version === navigationVersion) { renderAuth('verify', values.email); notify('Your next step is email verification. Enter the code from your inbox.'); } }
     if (mode === 'verify') { await api.verify(values.email, values.code); if (version === navigationVersion) { renderAuth('login', values.email); notify('Email verified. Sign in with your password.'); } }
     if (mode === 'recover') { await api.recover(values.email); if (version === navigationVersion) renderAuth('reset', values.email); }
@@ -263,9 +271,17 @@ async function openSharing(kind, source) {
 }
 async function copyText(text) { try { await navigator.clipboard.writeText(text); notify('Link copied. You can share it with others.'); } catch { openModal('Your shareable link', `<p class="muted">Press and hold the link to copy it.</p><input readonly aria-label="Public link" value="${esc(text)}">${linkButton(text)}`); modal.querySelector('input').select(); } }
 
+const studentDiscovery = createStudentDiscovery({ api, esc, field, check, button, icon, main, head, empty, loading, fresh, openModal, modalForm, linkButton, openPublication, closeModal: () => modal.close(), modalVersion: () => modalVersion });
+function discoveryTabs() {
+  return `<div class="discovery-tabs" aria-label="Discovery sections">${button('Students', () => { state.discoveryTab = 'students'; go('discover', false); }, state.discoveryTab === 'work' ? 'secondary' : '', 'people')}${button('Shared work', () => { state.discoveryTab = 'work'; go('discover', false); }, state.discoveryTab === 'work' ? '' : 'secondary', 'portfolio')}</div>`;
+}
 async function discoverPage(version, id) {
+  if (state.discoveryTab === 'work') return sharedWorkPage(version, id);
+  return studentDiscovery.render(version, id, discoveryTabs());
+}
+async function sharedWorkPage(version, id) {
   const shares = await api.community(); if (!fresh(version, id)) return; state.shares = shares;
-  main(head('Good work deserves a spotlight.', 'Explore projects, milestones and NOC previews students choose to share.', refreshButton() + (state.user.role !== 'STUDENT' ? button('Manage my previous shares', managePreviousShares, 'ghost small', 'shield') : '')) + `<label class="search">${icon('search')}<input id="discover-search" type="search" placeholder="Search work, people or categories" aria-label="Search shared work"></label><div id="shared-list"></div>`);
+  main(head('Good work deserves a spotlight.', 'Explore projects, milestones and NOC previews students choose to share.', refreshButton() + (state.user.role !== 'STUDENT' ? button('Manage my previous shares', managePreviousShares, 'ghost small', 'shield') : '')) + discoveryTabs() + `<label class="search">${icon('search')}<input id="discover-search" type="search" placeholder="Search work, people or categories" aria-label="Search shared work"></label><div id="shared-list"></div>`);
   const draw = query => { const rows = state.shares.filter(item => [item.title, item.summary, item.display_name, item.category].some(v => String(v || '').toLowerCase().includes(query.toLowerCase()))); document.querySelector('#shared-list').innerHTML = rows.length ? `<div class="grid">${rows.map(item => `<article class="card"><div class="card-top"><div class="card-icon ${item.source_kind === 'NOC' ? 'gold' : ''}">${icon(item.source_kind === 'NOC' ? 'file' : 'portfolio')}</div><span class="badge neutral">${esc(item.category || item.source_kind)}</span></div><h3>${esc(item.title)}</h3><p class="muted pre">${esc(excerpt(item.summary) || 'Open this publication to explore the shared work.')}</p><div class="meta">${icon('user')}${esc(item.display_name)}</div>${item.source_kind === 'NOC' ? `<div class="mt-small">${badge(item.status)}</div>` : ''}<div class="card-actions">${button('Explore work', () => openPublication(item), 'secondary small', 'arrow')}</div></article>`).join('')}</div>` : empty(query ? 'No matching work yet.' : 'The next great idea could be yours.', query ? 'Try another name, topic or category.' : 'Student previews appear here only after their owners choose to publish them.', 'discover'); };
   draw(''); document.querySelector('#discover-search').addEventListener('input', event => draw(event.target.value));
 }
@@ -287,15 +303,54 @@ async function profilePage(version, id) {
   const user = await api.currentProfile(); if (!fresh(version, id)) return; state.user = user;
   const checks = [['full_name', 'Name'], ['department', 'Department'], ['programme', 'Programme'], ['bio', 'Biography'], ['skills', 'Skills']];
   main(head('A little more you.', 'Tell your story and keep your account details up to date.') + `<section class="grid"><article class="card"><div class="profile-banner"><div class="avatar">${esc(initials(user.full_name))}</div><div class="grow"><h2>${esc(user.full_name)}</h2><span class="badge">${esc(roleName(user.role))}</span></div></div><p class="break">${esc(user.email)}</p><div class="meta">${icon('check')}Verified sign-in email</div><div class="mt-small">${user.identity_verified ? '<span class="badge">Institutional identity verified</span>' : '<span class="badge neutral">Profile details are self-reported</span>'}</div><div class="between mt"><strong>Profile details</strong><span class="muted">${completion()}% complete</span></div><progress class="progress mt-small" max="100" value="${completion()}" aria-label="Profile completeness ${completion()} percent"></progress><div class="profile-checks">${checks.map(([key, title]) => `<span class="${user[key]?.trim() ? 'done' : ''}">${user[key]?.trim() ? '✓ ' : '+ '}${title}</span>`).join('')}</div><p class="tiny muted mt">Completion counts filled details. It does not verify achievements or grant staff access.</p></article><article class="card"><div class="card-icon gold">${icon('shield')}</div><h3 class="mt">Your account, protected.</h3><p class="muted mt-small">Your role and verified email are managed securely. Profile edits cannot change your permissions.</p><p class="tiny muted mt">Changing identity details clears previous identity verification. An administrator can verify your details against institutional records.</p>${button('Change password', () => modalForm('Reset your password', '<p class="muted">You will be signed out so you can request a recovery code and choose a new password.</p>', 'Continue to password reset', async () => { const email = state.user.email; clearPrivateState(); await api.logout(); renderAuth('recover', email); }), 'ghost mt', 'shield')}</article></section><section class="card mt"><h2>Edit your profile</h2><form id="profile-form" class="form-grid two mt">${field('Full name', 'full_name', user.full_name, { required: true, max: 120, autocomplete: 'name' })}${field(user.role === 'VIEWER' ? 'Organisation (optional)' : 'Department', 'department', user.department, { required: user.role !== 'VIEWER', max: 120 })}${field('Student / staff ID (optional)', 'student_number', user.student_number, { max: 80 })}${field(user.role === 'VIEWER' ? 'Professional interests' : 'Programme / teaching area', 'programme', user.programme, { max: 120 })}${field('About you', 'bio', user.bio, { area: true, max: 1000, full: true, placeholder: 'A few lines about your interests, experience and goals.' })}${field('Skills & interests', 'skills', user.skills, { max: 300, full: true, placeholder: 'Design, research, Java, public speaking…' })}${field('Website (optional)', 'website', user.website, { type: 'url', max: 500, full: true, placeholder: 'https://' })}${formError}<div class="form-actions full"><button type="submit" class="btn">Save profile</button></div></form></section>`);
-  bindForm('profile-form', async values => { const saved = await api.updateProfile(values); if (!fresh(version, id)) return; state.user = saved; notify('Your profile has been updated.'); await go('profile', false); });
+  if (user.role === 'STUDENT') {
+    document.querySelector('#profile-form .form-actions').insertAdjacentHTML('beforebegin', `<div class="discovery-profile full"><h3>Student discovery</h3><p class="tiny muted mt-small">Your name, department, programme, skills, bio, website, academic details and community work can appear to signed-in members when you enable discovery.</p><div class="form-grid two mt">${field('CGPA out of 10 (optional)', 'cgpa', user.cgpa ?? '', { type: 'number', step: '0.01', numberMin: 0, numberMax: 10, help: 'Self-reported, up to two decimal places.' })}${field('Graduation year (optional)', 'graduation_year', user.graduation_year ?? '', { type: 'number', numberMin: 2000, numberMax: 2100 })}</div>${check('Show my profile in student discovery', 'discovery_enabled', !!user.discovery_enabled)}</div>`);
+  }
+  bindForm('profile-form', async values => {
+    if (user.role === 'STUDENT') values.discovery_enabled = !!values.discovery_enabled;
+    const saved = await api.updateProfile(values); if (!fresh(version, id)) return; state.user = saved; notify('Your profile has been updated.'); await go('profile', false);
+  });
 }
 async function peoplePage(version, id) {
-  const people = await api.listProfiles(); if (!fresh(version, id)) return; state.profiles = people;
-  main(head('People behind the progress.', 'Student details visible to your staff account.', refreshButton()) + `<label class="search">${icon('search')}<input id="people-search" type="search" placeholder="Search name or department" aria-label="Search students"></label><div id="people-list"></div>`);
-  const draw = query => { const rows = people.filter(p => p.role === 'STUDENT' && [p.full_name, p.department, p.programme].some(v => String(v || '').toLowerCase().includes(query.toLowerCase()))); document.querySelector('#people-list').innerHTML = rows.length ? `<div class="grid">${rows.map(p => `<article class="card"><div class="row"><div class="avatar">${esc(initials(p.full_name))}</div><div class="grow"><h3>${esc(p.full_name)}</h3><p class="muted">${esc(p.department || 'Department not added')}</p></div></div><p class="muted mt pre">${esc(excerpt(p.bio) || p.programme || 'This student has not added a biography.')}</p><div class="card-actions">${button('View profile', () => openPerson(p), 'secondary small', 'user')}${button('Message', () => openChat({ contact_id: p.id, full_name: p.full_name, role: p.role, department: p.department, can_send: true }), 'ghost small', 'chat')}</div></article>`).join('')}</div>` : empty('No matching students.', 'Try a different name or department.', 'people'); };
-  draw(''); document.querySelector('#people-search').addEventListener('input', event => draw(event.target.value));
+  const people = await api.listProfiles();
+  if (!fresh(version, id)) return;
+  state.profiles = people;
+  let filters = studentDiscovery.defaults();
+  main(head('Student roster', 'Student details visible to your staff account.', refreshButton()) +
+    `<div class="discovery-search"><button id="roster-filters" class="btn secondary" type="button">${icon('settings')}<span>Filters</span></button><label class="search">${icon('search')}<input id="people-search" type="search" placeholder="Name, skill or programme" aria-label="Search students"></label></div><div id="people-list"></div>`);
+  const search = document.querySelector('#people-search');
+  const includes = (value, term) => String(value || '').toLowerCase().includes(String(term || '').trim().toLowerCase());
+  function draw() {
+    const rows = people.filter(student => {
+      if (student.role !== 'STUDENT') return false;
+      if (!includes([student.full_name, student.department, student.programme, student.skills, student.bio].join(' '), search.value)) return false;
+      if (!includes(student.department, filters.department_filter) || !includes(student.programme, filters.programme_filter) || !includes(student.skills, filters.skill_filter)) return false;
+      if (filters.verified_only && !student.identity_verified) return false;
+      if (filters.graduation_year_filter && Number(student.graduation_year) !== Number(filters.graduation_year_filter)) return false;
+      if (filters.minimum_cgpa !== '' && (student.cgpa == null || Number(student.cgpa) <= Number(filters.minimum_cgpa))) return false;
+      return filters.maximum_cgpa === '' || (student.cgpa != null && Number(student.cgpa) <= Number(filters.maximum_cgpa));
+    });
+    rows.sort((a, b) => {
+      if (filters.sort_by.startsWith('cgpa_')) {
+        if ((a.cgpa == null) !== (b.cgpa == null)) return a.cgpa == null ? 1 : -1;
+        const score = Number(a.cgpa) - Number(b.cgpa);
+        if (score) return filters.sort_by === 'cgpa_desc' ? -score : score;
+      }
+      if (filters.sort_by === 'recent') return String(b.created_at || '').localeCompare(String(a.created_at || ''));
+      return a.full_name.localeCompare(b.full_name);
+    });
+    document.querySelector('#people-list').innerHTML = rows.length ? `<div class="grid">${rows.map(p => `<article class="card"><div class="row"><div class="avatar">${esc(initials(p.full_name))}</div><div class="grow"><h3>${esc(p.full_name)}</h3><p class="muted">${esc(p.department || 'Department not added')}</p></div></div><p class="muted mt pre">${esc(excerpt(p.bio) || p.programme || 'This student has not added a biography.')}</p><div class="card-actions">${button('View profile', () => openPerson(p), 'secondary small', 'user')}${button('Message', () => openChat({ contact_id: p.id, full_name: p.full_name, role: p.role, department: p.department, can_send: true }), 'ghost small', 'chat')}</div></article>`).join('')}</div>` : empty('No matching students.', 'Try a different name or department.', 'people');
+  }
+  document.querySelector('#roster-filters').addEventListener('click', () => studentDiscovery.filterForm(filters, next => {
+    filters = next;
+    const count = Object.entries(next).filter(([key, value]) => key !== 'sort_by' && value !== '' && value !== false).length;
+    document.querySelector('#roster-filters span').textContent = count ? `Filters (${count})` : 'Filters';
+    draw();
+  }, false));
+  search.addEventListener('input', draw);
+  draw();
 }
-function openPerson(person) { openModal(person.full_name, `<div class="profile-banner"><div class="avatar">${esc(initials(person.full_name))}</div><div>${badge(roleName(person.role))}<p class="muted mt-small">${esc(person.department)}</p></div></div>${person.identity_verified ? '<span class="badge">Institutional identity verified</span>' : '<span class="badge neutral">Self-reported profile details</span>'}${[['Programme / interests', person.programme], ['Biography', person.bio], ['Skills', person.skills], ['Institution ID', person.student_number || 'Not provided'], ['Verified email', person.email]].map(([name, value]) => `<div class="detail-block"><div class="eyebrow">${esc(name)}</div><p class="pre">${esc(value || 'Not added')}</p></div>`).join('')}${linkButton(person.website, 'Visit website')}`); }
+function openPerson(person) { openModal(person.full_name, `<div class="profile-banner"><div class="avatar">${esc(initials(person.full_name))}</div><div>${badge(roleName(person.role))}<p class="muted mt-small">${esc(person.department)}</p></div></div>${person.identity_verified ? '<span class="badge">Institutional identity verified</span>' : '<span class="badge neutral">Self-reported profile details</span>'}${[['Programme / interests', person.programme], ['Biography', person.bio], ['Skills', person.skills], ['CGPA (self-reported)', person.cgpa == null ? '' : Number(person.cgpa).toFixed(2) + ' / 10'], ['Graduation year', person.graduation_year], ['Institution ID', person.student_number || 'Not provided'], ['Verified email', person.email]].map(([name, value]) => `<div class="detail-block"><div class="eyebrow">${esc(name)}</div><p class="pre">${esc(value || 'Not added')}</p></div>`).join('')}${linkButton(person.website, 'Visit website')}`); }
 async function accountsPage(version, id) {
   const [people, capabilities] = await Promise.all([api.listProfiles(), api.capabilities().catch(() => null)]); if (!fresh(version, id)) return;
   state.profiles = people; state.canManageAdmins = capabilities?.can_manage_admins === true; state.capabilitiesLoaded = capabilities !== null;
@@ -383,9 +438,27 @@ async function openChat(contact) {
 function settingsPage() {
   const settings = state.settings;
   main(head('Make yourself at home.', 'Small preferences that make Certiflow feel like your space.') + `<div class="grid"><section class="card"><div class="card-icon gold">${icon('settings')}</div><h2 class="mt">Appearance</h2><p class="muted mt-small">Choose a palette for every page.</p><form id="appearance-form" class="form-grid mt">${field('Colour palette', 'palette', settings.palette || 'forest', { options: [['forest', 'Forest · calm & academic'], ['plum', 'Plum · warm & creative'], ['teal', 'Teal · fresh & focused'], ['terracotta', 'Terracotta · earthy & bright']] })}${check('Dark appearance', 'dark', !!settings.dark)}<button class="btn" type="submit">Save appearance</button></form></section><section class="card"><div class="card-icon">${icon('chat')}</div><h2 class="mt">Chat preferences</h2><p class="muted mt-small">Saved on this device for your account.</p><form id="chat-settings-form" class="mt">${check('Show message previews in the inbox', 'previews', settings.previews !== false)}${check('Follow new messages automatically', 'autoFollow', settings.autoFollow !== false)}${check('Larger message text', 'largeText', !!settings.largeText)}${check('Compact message spacing', 'compact', !!settings.compact)}${check('Enter sends a message', 'enterToSend', !!settings.enterToSend)}<p class="tiny muted">Shift+Enter adds a new line. Ctrl+Enter always sends.</p><button class="btn mt" type="submit">Save chat preferences</button></form></section></div><div class="info mt">Passwords, session tokens, private documents and unsent messages are not saved in browser storage. An internet connection is required.</div>`);
+  if (updates) { document.querySelector('#main').insertAdjacentHTML('beforeend', '<section id="update-settings" class="card mt" aria-label="App updates"></section>'); updates.settings(); }
   bindForm('appearance-form', async values => { state.settings.palette = values.palette; state.settings.dark = !!values.dark; saveSettings(); notify('Your appearance has been updated.'); });
   bindForm('chat-settings-form', async values => { for (const key of ['previews', 'autoFollow', 'largeText', 'compact', 'enterToSend']) state.settings[key] = !!values[key]; saveSettings(); notify('Chat preferences saved.'); });
 }
 
 // The desktop and Android clients use the same server accounts; role selection never happens here.
-renderAuth('login');
+async function enterWorkspace(profile) {
+  state.user = profile; state.settings = readSettings(profile.id); applyAppearance(); state.history = [];
+  state.discoveryTab = 'students'; await go(profile.role === 'VIEWER' ? 'discover' : 'home', false);
+}
+async function startSession() {
+  if (!api.hasSavedSession) { renderAuth('login'); return; }
+  root.innerHTML = loading('Opening your saved account…');
+  try {
+    const profile = await api.restoreSession();
+    if (profile) await enterWorkspace(profile); else renderAuth('login');
+  } catch (error) {
+    renderAuth('login');
+    if (api.hasSavedSession) document.querySelector('#auth-extra').insertAdjacentHTML('afterbegin', `<p class="info">${esc(error.message)}</p>${button('Retry saved sign-in', startSession, 'secondary')}`);
+    else notify(error.message);
+  }
+}
+const updates = startUpdates();
+startSession();

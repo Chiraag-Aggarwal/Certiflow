@@ -36,12 +36,14 @@ public final class MainActivity extends Activity {
     private WebView web;
     private ValueCallback<Uri[]> pendingPicker;
     private byte[] pendingDownload;
+    private AndroidUpdates updates;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.rgb(247, 248, 242));
         web = new WebView(this);
+        updates = new AndroidUpdates(this, web);
         root.addView(web, new FrameLayout.LayoutParams(-1, -1));
         setContentView(root);
         // Keep content clear of status/navigation bars and the onscreen keyboard on Android 16.
@@ -61,7 +63,7 @@ public final class MainActivity extends Activity {
         WebView.setWebContentsDebuggingEnabled(false);
         WebSettings settings = web.getSettings();
         settings.setJavaScriptEnabled(true);
-        settings.setDomStorageEnabled(true); // Only appearance preferences; sessions stay in memory.
+        settings.setDomStorageEnabled(true); // Appearance preferences only; credentials use the Keystore bridge.
         settings.setAllowFileAccess(false);
         settings.setAllowContentAccess(true); // Android's document picker supplies content URIs.
         settings.setAllowFileAccessFromFileURLs(false);
@@ -73,6 +75,8 @@ public final class MainActivity extends Activity {
         settings.setJavaScriptCanOpenWindowsAutomatically(false);
         android.webkit.CookieManager.getInstance().setAcceptThirdPartyCookies(web, false);
         web.addJavascriptInterface(new NativeFiles(), "CertiflowNative");
+        web.addJavascriptInterface(new SecureSessionStore(this), "CertiflowSession");
+        web.addJavascriptInterface(updates, "CertiflowUpdates");
         web.setWebViewClient(new LocalClient());
         web.setWebChromeClient(new Chrome());
         web.loadUrl(START);
@@ -218,11 +222,12 @@ public final class MainActivity extends Activity {
         });
     }
     @Override protected void onPause() { super.onPause(); if (web != null) web.onPause(); }
-    @Override protected void onResume() { super.onResume(); if (web != null) web.onResume(); }
+    @Override protected void onResume() { super.onResume(); if (web != null) web.onResume(); if (updates != null) updates.onResume(); }
     @Override protected void onDestroy() {
         if (pendingPicker != null) pendingPicker.onReceiveValue(null);
         pendingDownload = null;
-        if (web != null) { web.removeJavascriptInterface("CertiflowNative"); web.destroy(); }
+        if (updates != null) updates.close();
+        if (web != null) { web.removeJavascriptInterface("CertiflowNative"); web.removeJavascriptInterface("CertiflowSession"); web.removeJavascriptInterface("CertiflowUpdates"); web.destroy(); }
         super.onDestroy();
     }
 }

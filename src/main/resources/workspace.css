@@ -28,3 +28,5 @@
 .app-page .publication-byline { -fx-padding: 12px 0 0 0; -fx-border-color: -cf-border; -fx-border-width: 1px 0 0 0; }
 .app-page .publication-files { -fx-background-color: -cf-soft; -fx-background-radius: 12px; -fx-padding: 12px; }
 .app-page:compact .collection-tools, .app-page:compact .publication-card { -fx-padding: 18px; }
+.app-page .student-filter-button { -fx-background-color: -cf-tint; -fx-text-fill: -cf-accent; -fx-font-weight: bold; -fx-background-radius: 12px; -fx-min-height: 42px; }
+.app-page .student-filter-fields { -fx-padding: 18px; }

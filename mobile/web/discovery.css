@@ -1,0 +1,18 @@
+.check small { display:block; margin-top:3px; }
+.discovery-tabs { display:flex; flex-wrap:wrap; gap:8px; margin:4px 0 20px; }
+.discovery-tabs button { flex:1; min-height:46px; }
+.discovery-search { display:flex; gap:10px; align-items:stretch; margin-bottom:12px; }
+.discovery-search > .btn { flex:none; padding:11px 13px; min-width:96px; }
+.discovery-search .search { flex:1; min-width:0; margin:0; }
+.discovery-search input { min-width:0; width:100%; }
+.filter-summary { display:flex; flex-wrap:wrap; gap:7px; align-items:center; margin:8px 0; }
+.academic-strip { background:var(--brand-soft); color:var(--ink); border-radius:12px; padding:12px 14px; margin:12px 0 7px; font-weight:700; font-size:.86rem; }
+.student-skills { padding-top:12px; border-top:1px solid var(--line); overflow-wrap:anywhere; font-size:.85rem; }
+.student-result .card-actions { justify-content:space-between; }
+.student-result .avatar { width:46px; height:46px; }
+.discovery-pages { display:flex; justify-content:center; align-items:center; flex-wrap:wrap; gap:14px; margin:22px 0; }
+.discovery-profile { border:1px solid var(--line); border-radius:16px; padding:16px; background:var(--brand-soft); }
+@media(max-width:350px) { .discovery-search { gap:6px; } .discovery-search > .btn { min-width:76px; padding:10px 8px; gap:5px; font-size:.75rem; } }
+.update-banner { position:relative; z-index:4; padding:12px 18px; background:var(--brand-soft); border-bottom:1px solid var(--line); }
+.update-banner[hidden] { display:none; }
+.update-banner p, #update-settings p { margin:3px 0 8px; }

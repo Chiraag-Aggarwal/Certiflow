@@ -7,11 +7,14 @@ import java.net.http.*;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 /**
- * Supabase HTTP transport and in-memory session lifecycle. The publishable API key
+ * Supabase transport and renewable sessions. Only the refresh credential is stored securely.
+ * The publishable API key
  * identifies the project; the signed-in user's token determines database access.
  * Synchronized entry points prevent token refresh and logout from racing requests.
  */
@@ -20,26 +23,71 @@ final class SupabaseApi {
     private final URI base;
     private final String key;
     private final HttpClient http;
+    private final SessionStore store;
+    private final Object persistenceLock = new Object();
+    private volatile boolean rememberSession;
     private String accessToken;
     private String refreshToken;
     private Instant expiresAt = Instant.EPOCH;
     private String userId;
 
     SupabaseApi(CloudConfig config) {
+        this(config, Path.of(System.getProperty("certiflow.data.dir", "data")));
+    }
+    SupabaseApi(CloudConfig config, Path directory) {
         this(config.url(), config.publicKey(), HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15))
-            .followRedirects(HttpClient.Redirect.NEVER).build());
+            .followRedirects(HttpClient.Redirect.NEVER).build(), SessionStore.desktop(directory));
     }
     // Package-private transport injection supports local contract tests without live accounts.
-    SupabaseApi(URI base, String key, HttpClient http) { this.base = base; this.key = key; this.http = http; }
+    SupabaseApi(URI base, String key, HttpClient http) { this(base,key,http,SessionStore.NONE); }
+    SupabaseApi(URI base, String key, HttpClient http, SessionStore store) { this.base = base; this.key = key; this.http = http; this.store = store; }
+    boolean supportsSavedSession() { return store.supported(); }
+    boolean hasSavedSession() { return store.supported() && store.exists(); }
+    /** No network or API lock: clicking Sign out must forget the device immediately. */
+    void forgetSavedSession() {
+        synchronized (persistenceLock) {
+            rememberSession = false;
+            try { store.clear(); }
+            catch (IOException ex) { throw new IllegalStateException("Could not remove saved sign-in from this device. Check folder permissions.", ex); }
+        }
+    }
 
     synchronized JsonObject signIn(String email, String password) throws IOException {
+        return signIn(email,password,true);
+    }
+    synchronized JsonObject signIn(String email, String password, boolean remember) throws IOException {
         clearSession();
+        forgetSavedSession();
+        synchronized (persistenceLock) { rememberSession = remember && store.supported(); }
         JsonObject response = json("POST", "/auth/v1/token?grant_type=password", Map.of("email",email,"password",password), false).getAsJsonObject();
         JsonObject user = response.getAsJsonObject("user");
         if (!user.has("email_confirmed_at") || user.get("email_confirmed_at").isJsonNull())
             throw new IOException("Verify your email before signing in.");
         acceptSession(response);
         return user;
+    }
+    synchronized boolean restoreSession() throws IOException {
+        clearSession();
+        if (!hasSavedSession()) return false;
+        String saved = store.load();
+        if (saved == null) return false;
+        String subject, token;
+        try {
+            JsonObject envelope = JsonParser.parseString(saved).getAsJsonObject();
+            subject = envelope.get("subject").getAsString(); token = envelope.get("refresh_token").getAsString();
+            if (envelope.size()!=4 || envelope.get("version").getAsInt()!=1 || !base.toString().equals(envelope.get("project").getAsString())
+                || subject.length()!=36 || !UUID.fromString(subject).toString().equalsIgnoreCase(subject) || token.isBlank() || token.length()>4096) throw new IllegalArgumentException();
+        } catch (RuntimeException ex) { forgetSavedSession(); return false; }
+        synchronized (persistenceLock) { rememberSession = true; }
+        try {
+            JsonObject result = json("POST", "/auth/v1/token?grant_type=refresh_token", Map.of("refresh_token",token), false).getAsJsonObject();
+            acceptSession(result, subject);
+            return true;
+        } catch (IOException | RuntimeException ex) {
+            clearSession();
+            if (permanentAuthFailure(ex)) { forgetSavedSession(); return false; }
+            throw new IOException("Could not restore your saved sign-in. Check your connection and try again.", ex);
+        }
     }
     synchronized void signUp(String email, String password, String name, String department, String number, String accountType) throws IOException {
         json("POST", "/auth/v1/signup", Map.of("email",email,"password",password,"data",
@@ -56,6 +104,7 @@ final class SupabaseApi {
     }
     synchronized void resetPassword(String email, String code, String password) throws IOException {
         clearSession();
+        forgetSavedSession();
         try {
             // Use the recovery session only for this password change, then discard it.
             acceptSession(json("POST", "/auth/v1/verify", Map.of("type","recovery","email",email,"token",code), false).getAsJsonObject());
@@ -64,11 +113,12 @@ final class SupabaseApi {
         } finally { clearSession(); }
     }
     synchronized void signOut() {
+        forgetSavedSession();
         try { if (accessToken != null) json("POST", "/auth/v1/logout?scope=local", Map.of(), true); }
         catch (IOException ignored) { /* Local logout still clears credentials when offline. */ }
         finally { clearSession(); }
     }
-    synchronized void clearSession() { accessToken = null; refreshToken = null; userId = null; expiresAt = Instant.EPOCH; }
+    synchronized void clearSession() { accessToken = null; refreshToken = null; userId = null; expiresAt = Instant.EPOCH; rememberSession = false; }
     synchronized String userId() { return userId; }
 
     synchronized JsonElement json(String method, String path, Object body, boolean authenticated) throws IOException {
@@ -107,17 +157,39 @@ final class SupabaseApi {
         String expectedUser = userId;
         try {
             JsonObject refreshed = json("POST", "/auth/v1/token?grant_type=refresh_token", Map.of("refresh_token",refreshToken), false).getAsJsonObject();
-            acceptSession(refreshed);
-            if (!expectedUser.equals(userId)) { clearSession(); throw new IOException("Please sign in again."); }
-        } catch (IOException | RuntimeException ex) { clearSession(); throw new IOException("Your session expired. Sign in again.", ex); }
+            acceptSession(refreshed, expectedUser);
+        } catch (IOException | RuntimeException ex) {
+            if (permanentAuthFailure(ex)) { clearSession(); forgetSavedSession(); throw new IOException("Your session expired. Sign in again.", ex); }
+            throw new IOException("Could not refresh your sign-in. Check your connection and try again.", ex);
+        }
     }
     private void acceptSession(JsonObject response) throws IOException {
+        acceptSession(response,null);
+    }
+    private void acceptSession(JsonObject response, String expectedUser) throws IOException {
         try {
-            accessToken = response.get("access_token").getAsString();
-            refreshToken = response.get("refresh_token").getAsString();
-            userId = response.getAsJsonObject("user").get("id").getAsString();
-            expiresAt = Instant.now().plusSeconds(response.get("expires_in").getAsLong());
-        } catch (RuntimeException ex) { clearSession(); throw new IOException("Sign-in did not return a valid session.", ex); }
+            String access = response.get("access_token").getAsString(), refresh = response.get("refresh_token").getAsString();
+            JsonObject user = response.getAsJsonObject("user");
+            String subject = user.get("id").getAsString(); long lifetime = response.get("expires_in").getAsLong();
+            if (subject.length()!=36 || !UUID.fromString(subject).toString().equalsIgnoreCase(subject) || lifetime<=0
+                || access.isBlank() || refresh.isBlank() || refresh.length()>4096
+                || !user.has("email_confirmed_at") || user.get("email_confirmed_at").isJsonNull()
+                || (expectedUser!=null && !expectedUser.equals(subject))) throw new IllegalArgumentException();
+            accessToken = access; refreshToken = refresh; userId = subject; expiresAt = Instant.now().plusSeconds(lifetime);
+        } catch (RuntimeException ex) { clearSession(); throw new InvalidSessionException("Sign-in did not return a valid verified session.", ex); }
+        synchronized (persistenceLock) {
+            if (rememberSession) store.save(JSON.toJson(Map.of("version",1,"project",base.toString(),"subject",userId,"refresh_token",refreshToken)));
+        }
+    }
+    private static boolean permanentAuthFailure(Exception ex) {
+        return ex instanceof InvalidSessionException || ex instanceof ApiException api && (api.status==400 || api.status==401 || api.status==403);
+    }
+    private static final class InvalidSessionException extends IOException {
+        InvalidSessionException(String message, Throwable cause) { super(message,cause); }
+    }
+    private static final class ApiException extends IOException {
+        final int status;
+        ApiException(String message,int status) { super(message); this.status=status; }
     }
     private static IOException error(HttpResponse<byte[]> response) {
         String code = ""; String message = "The operation could not be completed (" + response.statusCode() + ").";
@@ -133,6 +205,6 @@ final class SupabaseApi {
         if (code.equals("email_address_not_authorized") || code.equals("over_email_send_rate_limit"))
             message = "Email delivery is not ready or its limit has been reached. Ask your administrator to check the mail settings.";
         if (code.equals("42P01") || code.equals("PGRST205")) message = "The database setup is incomplete. Ask your administrator to complete the Certiflow migration.";
-        return new IOException(message.length() > 300 ? message.substring(0,300) : message);
+        return new ApiException(message.length() > 300 ? message.substring(0,300) : message,response.statusCode());
     }
 }

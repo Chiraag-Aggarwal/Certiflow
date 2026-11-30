@@ -23,6 +23,15 @@ public class TeacherProfileView {
         TextField programme = input(user.programme(), viewer?"Job title or professional interests":"Course, programme or teaching area", "profile-programme");
         TextField skills = input(user.skills(), "For example: research, Java, public speaking", "profile-skills");
         TextField website = input(user.website(), "https://your-website.example", "profile-website");
+        TextField cgpa = input(user.cgpa()==null?"":user.cgpa().toPlainString(), "Optional · 0 to 10", "profile-cgpa");
+        TextField graduationYear = input(user.graduationYear()==null?"":user.graduationYear().toString(), "For example: 2027", "profile-graduation-year");
+        CheckBox discovery = new CheckBox("Show my profile in student discovery");
+        discovery.setId("profile-discovery-enabled");discovery.setSelected(user.discoveryEnabled());discovery.setWrapText(true);
+        VBox academic = new VBox(16,PageComponents.section("students","Your academic profile","Add real details so people can find relevant student profiles."),
+            Ui.grid(2,250,field("CGPA out of 10 (optional)",cgpa),field("Graduation year (optional)",graduationYear)),discovery,
+            Ui.muted("Turning this on shares your name, department, programme, skills, introduction, website, CGPA and graduation year with signed-in Certiflow users. Email, institution ID, private applications and remarks stay private. CGPA remains self-reported."));
+        academic.setVisible(user.role()==AppData.Role.STUDENT);academic.setManaged(user.role()==AppData.Role.STUDENT);
+        academic.setMinWidth(0);academic.getStyleClass().add("profile-form-section");
         TextArea bio = new TextArea(safe(user.bio()));
         bio.setId("profile-bio"); bio.setPromptText("A short introduction, interests and current goals");
         bio.setAccessibleText("About me"); bio.setWrapText(true); bio.setPrefRowCount(4); bio.setMinWidth(0);
@@ -50,13 +59,14 @@ public class TeacherProfileView {
         VBox account = Ui.card(Ui.section("Edit your profile", viewer
             ? "Introduce yourself and the work you are interested in."
             : "Keep your background, interests and goals up to date."),
-            basics, story, links, identityNotice, feedback, save);
+            basics,academic, story, links, identityNotice, feedback, save);
         account.setId("profile-account-panel");
         account.getStyleClass().add("profile-editor-card");
         save.setOnAction(event -> {
             String newName = name.getText(), newDepartment = department.getText(), newNumber = number.getText();
             String newBio = bio.getText(), newSkills = skills.getText(), newProgramme = programme.getText(), newWebsite = website.getText();
-            Background.run(account, () -> App.data().updateProfile(newName, newDepartment, newNumber, newBio, newSkills, newProgramme, newWebsite), updated -> {
+            String newCgpa=cgpa.getText(),newYear=graduationYear.getText();boolean newDiscovery=discovery.isSelected();
+            Background.run(account, () -> App.data().updateProfile(newName, newDepartment, newNumber, newBio, newSkills, newProgramme, newWebsite,newCgpa,newYear,newDiscovery), updated -> {
                 App.updatedUser(updated); renderIdentity(identity, updated); Ui.feedback(feedback, "Profile updated.", true);
             }, error -> Ui.feedback(feedback, error.getMessage(), false));
         });

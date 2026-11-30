@@ -20,6 +20,8 @@ Everyone uses one sign-in page with their real email and password. Certiflow rea
 
 Registration opens **Verify your email** automatically with your email filled in; paste the code from your inbox into **Verification code** and press **Verify email**. You can also open verification from **Already have a code? Verify email** on registration or **Verify email / resend code** on sign-in. Returning to sign-in preserves the email. Use a password of 12–128 characters.
 
+To find students, use **Student profiles** in the desktop **Community** or **Discover** menu, or **Discover → Students** on Android. Choose **Filters** beside the search field. Combine CGPA, department, programme, skill, graduation year, verified identity and shared work. **CGPA above 9** matches 9.01 through 10.00. Students choose whether to appear through the discovery option in their profile. CGPA is self-reported.
+
 The student/staff ID is optional. Enter your institution's roll number or employee ID if you have one; otherwise leave it blank. Profiles show **Not provided** for missing IDs. The verified email identifies your sign-in account.
 
 The app starts maximised with the standard Windows title bar and controls. Minimise it, restore a smaller window, resize its edges, or snap it beside another app. Full screen is optional: press **F11** or use the signed-in top-bar button; **Esc** leaves full screen. Restarting returns to a normal maximised window.
@@ -42,7 +44,7 @@ The `.tools` and `lib` folders are not committed; they support the prepared Desk
 See [database/README.md](../database/README.md). The current connected project has already been initialized; do not rerun its initial migration.
 
 - PostgreSQL stores real profiles, NOC applications, and portfolio metadata.
-- Supabase Auth manages passwords, verified email, sessions, and recovery. Session tokens and passwords are never saved in local files.
+- Supabase Auth manages passwords, verified email, sessions, and recovery. On Windows and Android, **Keep me signed in on this device** restores your account when you reopen Certiflow. The device encrypts the refresh token. Signing out removes the saved sign-in. Leave the box unchecked on shared devices.
 - Row-level security isolates students' records. Staff can review requests and view the roster. Viewer accounts can browse shared publications and edit their own profiles, but cannot access private student records, submit NOCs, approve requests, or assign roles.
 - Documents are uploaded to a private bucket. Owners can download their documents after signing in. The 25 MB limit and supported file types are checked in the app and storage configuration.
 - Email verification and password recovery require a working SMTP sender. Templates in `database/email-templates` display codes that can be entered directly in the app.

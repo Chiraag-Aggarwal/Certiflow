@@ -1,7 +1,7 @@
 /**
  * Certiflow's mobile API. Database RLS and checked RPCs remain the authority for
- * roles, recipients and visibility. Keep credentials in memory: neither private
- * records nor authentication tokens are written to browser storage or caches.
+ * roles, recipients and visibility. Passwords and access tokens stay in memory.
+ * Only the renewable credential can be kept in the Android encrypted native store.
  * All records retain their database snake_case names to keep this client small.
  */
 export const REQUEST_TYPES = Object.freeze(['Library Clearance', 'Laboratory Access', 'Sports Equipment', 'Internship',
@@ -78,14 +78,39 @@ function errorMessage(value, status) {
     `The operation could not be completed (${status}).`).slice(0, 300);
 }
 
-/** The injected transport is for local contract tests, never a different server. */
-export function createApi({ fetch: fetcher = (...args) => globalThis.fetch(...args), now = () => Date.now() } = {}) {
+function nativeSessionStore() {
+  const bridge = globalThis.CertiflowSession;
+  if (!bridge?.loadSession || !bridge?.saveSession || !bridge?.clearSession) return null;
+  return {
+    load() { const value = bridge.loadSession(); return value ? JSON.parse(value) : null; },
+    save(value) { if (!bridge.saveSession(JSON.stringify(value))) throw new Error('Could not securely save sign-in on this device. Uncheck Keep me signed in and try again.'); },
+    clear() { if (!bridge.clearSession()) throw new Error('Could not remove saved sign-in from this device. Try signing out again.'); }
+  };
+}
+
+/** The injected transport and secure store allow tests without real accounts or credentials. */
+export function createApi({ fetch: fetcher = (...args) => globalThis.fetch(...args), now = () => Date.now(), sessionStore = nativeSessionStore() } = {}) {
   let session = null;
   let profile = null;
   let generation = 0;
   let refreshing = null;
+  let rememberSession = false;
 
-  function clear() { generation++; session = null; profile = null; refreshing = null; }
+  function clear() { generation++; session = null; profile = null; refreshing = null; rememberSession = false; }
+  function forgetSaved() { rememberSession = false; sessionStore?.clear(); }
+  function readSaved() {
+    if (!sessionStore) return null;
+    let saved;
+    try { saved = sessionStore.load(); }
+    catch { return null; }
+    if (!saved) return null;
+    if (saved.version !== 1 || saved.project !== CONFIG.url || Object.keys(saved).length !== 4 || !UUID.test(saved.subject || '')
+        || typeof saved.refresh_token !== 'string' || !saved.refresh_token.trim() || saved.refresh_token.length > 4096) {
+      forgetSaved(); return null;
+    }
+    return saved;
+  }
+  function permanentAuthFailure(error) { return [400, 401, 403].includes(error?.status) || error?.code === 'session_invalid'; }
   function current() {
     if (!session || !profile) throw new Error('Please sign in again.');
     return profile;
@@ -99,11 +124,15 @@ export function createApi({ fetch: fetcher = (...args) => globalThis.fetch(...ar
     if (generation !== expectedGeneration) throw new Error('Your session changed. Please sign in again.');
     if (!result?.access_token || !result?.refresh_token || !UUID.test(result?.user?.id ?? '') ||
         !Number.isFinite(Number(result.expires_in)) || Number(result.expires_in) <= 0 ||
-        (expectedUser && result.user.id !== expectedUser)) {
-      clear(); throw new Error('Sign-in did not return a valid session. Please sign in again.');
+        !result?.user?.email_confirmed_at || result.refresh_token.length > 4096 || (expectedUser && result.user.id !== expectedUser)) {
+      const error = new Error('Sign-in did not return a valid verified session. Please sign in again.'); error.code = 'session_invalid'; throw error;
     }
     session = { access: result.access_token, refresh: result.refresh_token, userId: result.user.id,
       expiresAt: now() + Number(result.expires_in) * 1000 };
+    if (rememberSession && sessionStore) {
+      // Persist the rotated credential before another request or app process can use it.
+      sessionStore.save({ version: 1, project: CONFIG.url, subject: session.userId, refresh_token: session.refresh });
+    }
   }
 
   async function renew(force = false) {
@@ -119,8 +148,10 @@ export function createApi({ fetch: fetcher = (...args) => globalThis.fetch(...ar
           body: { refresh_token: token } });
         acceptSession(result, epoch, expectedUser);
       } catch (error) {
-        if (generation === epoch) clear();
-        throw new Error('Your session expired. Sign in again.', { cause: error });
+        if (generation === epoch && permanentAuthFailure(error)) { clear(); forgetSaved(); }
+        if (permanentAuthFailure(error)) throw new Error('Your session expired. Sign in again.', { cause: error });
+        // Offline and temporary server failures must not delete a valid saved credential.
+        throw error;
       }
     })();
     refreshing = pending;
@@ -202,9 +233,32 @@ export function createApi({ fetch: fetcher = (...args) => globalThis.fetch(...ar
 
   const client = {
     get profile() { return profile ? { ...profile } : null; },
-    async login(address, secret) {
+    get canRememberSession() { return !!sessionStore; },
+    get hasSavedSession() { return !!readSaved(); },
+    async restoreSession() {
       clear();
+      const saved = readSaved();
+      if (!saved) return null;
       const epoch = generation;
+      rememberSession = true;
+      try {
+        const result = await request('/auth/v1/token?grant_type=refresh_token', { auth: false, method: 'POST', body: { refresh_token: saved.refresh_token } });
+        acceptSession(result, epoch, saved.subject);
+        return await client.currentProfile();
+      } catch (error) {
+        if (generation === epoch) {
+          clear();
+          if (permanentAuthFailure(error)) { forgetSaved(); return null; }
+        }
+        error.retryable = true;
+        throw error;
+      }
+    },
+    async login(address, secret, { remember = true } = {}) {
+      clear();
+      forgetSaved();
+      const epoch = generation;
+      rememberSession = !!sessionStore && remember;
       const cleanEmail = email(address);
       if (typeof secret !== 'string' || !secret) throw new Error('Enter your password.');
       try {
@@ -236,6 +290,7 @@ export function createApi({ fetch: fetcher = (...args) => globalThis.fetch(...ar
     async resetPassword(address, code, secret) {
       const clean = password(secret);
       clear();
+      forgetSaved();
       const epoch = generation;
       try {
         const result = await request('/auth/v1/verify', { method: 'POST', auth: false, body: {
@@ -250,7 +305,9 @@ export function createApi({ fetch: fetcher = (...args) => globalThis.fetch(...ar
       // Clear immediately so pending loads cannot repopulate a signed-out screen.
       const access = session?.access;
       clear();
-      if (!access) return;
+      let storageError = null;
+      try { forgetSaved(); } catch (error) { storageError = error; }
+      if (!access) { if (storageError) throw storageError; return; }
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 10000);
       try {
@@ -259,6 +316,7 @@ export function createApi({ fetch: fetcher = (...args) => globalThis.fetch(...ar
           headers: { apikey: CONFIG.key, Authorization: `Bearer ${access}`, 'Content-Type': 'application/json' }, body: '{}' });
       } catch { /* Offline sign-out still destroys this device's credentials. */ }
       finally { clearTimeout(timer); }
+      if (storageError) throw storageError;
     },
     async currentProfile() {
       if (!session) throw new Error('Please sign in again.');
@@ -277,8 +335,47 @@ export function createApi({ fetch: fetcher = (...args) => globalThis.fetch(...ar
         student_number: text(fields.student_number, 80, 'Student / staff ID'), bio: text(fields.bio, 1000, 'About'),
         skills: text(fields.skills, 300, 'Skills'), programme: text(fields.programme, 120, 'Programme'), website: link(fields.website)
       };
+      // Only send new discovery fields when the form includes them; older clients remain compatible.
+      if (Object.hasOwn(fields, 'cgpa')) {
+        const value = String(fields.cgpa ?? '').trim();
+        if (value && (!/^\d{1,2}(\.\d{1,2})?$/.test(value) || Number(value) > 10)) throw new Error('CGPA must be between 0 and 10, with up to two decimal places.');
+        body.cgpa = value ? Number(value) : null;
+      }
+      if (Object.hasOwn(fields, 'graduation_year')) {
+        const value = String(fields.graduation_year ?? '').trim();
+        if (value && (!/^\d{4}$/.test(value) || Number(value) < 2000 || Number(value) > 2100)) throw new Error('Enter a graduation year from 2000 to 2100.');
+        body.graduation_year = value ? Number(value) : null;
+      }
+      if (Object.hasOwn(fields, 'discovery_enabled')) body.discovery_enabled = fields.discovery_enabled === true || fields.discovery_enabled === 'on';
       const saved = one(await request(`/rest/v1/profiles?id=eq.${id(user.id)}`, { method: 'PATCH', body }));
       profile = { ...saved }; return saved;
+    },
+    async searchStudents(filters = {}, offset = 0) {
+      current();
+      const number = (value, name, min, max, integer = false) => {
+        if (value == null || String(value).trim() === '') return null;
+        const n = Number(value);
+        if (!Number.isFinite(n) || n < min || n > max || (integer && !Number.isInteger(n))) throw new Error(`${name} must be between ${min} and ${max}.`);
+        return n;
+      };
+      const minimum = number(filters.minimum_cgpa, 'Minimum CGPA', 0, 10);
+      const maximum = number(filters.maximum_cgpa, 'Maximum CGPA', 0, 10);
+      if (minimum !== null && maximum !== null && minimum >= maximum) throw new Error('Maximum CGPA must be greater than the lower limit.');
+      if (!Number.isInteger(offset) || offset < 0) throw new Error('Invalid results page.');
+      const sort = filters.sort_by || 'name';
+      if (!['name', 'cgpa_desc', 'cgpa_asc', 'recent'].includes(sort)) throw new Error('Choose a valid sorting option.');
+      return rpc('search_students', {
+        search_text: text(filters.search_text, 200, 'Search'), minimum_cgpa: minimum, maximum_cgpa: maximum,
+        department_filter: text(filters.department_filter, 120, 'Department'), programme_filter: text(filters.programme_filter, 120, 'Programme'),
+        skill_filter: text(filters.skill_filter, 300, 'Skill'), graduation_year_filter: number(filters.graduation_year_filter, 'Graduation year', 2000, 2100, true),
+        verified_only: filters.verified_only === true, has_shared_work: filters.has_shared_work === true,
+        sort_by: sort, page_size: 30, page_offset: offset
+      });
+    },
+    studentSharedWork(studentId, offset = 0) {
+      current();
+      if (!Number.isInteger(offset) || offset < 0) throw new Error('Invalid results page.');
+      return rpc('student_shared_work', { student_id: id(studentId), page_size: 20, page_offset: offset });
     },
     listProfiles() { return all('profiles', 'full_name.asc,id.asc'); },
     contacts() { return all('rpc/contact_directory', 'full_name.asc,id.asc'); },

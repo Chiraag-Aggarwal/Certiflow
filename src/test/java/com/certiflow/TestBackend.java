@@ -25,6 +25,8 @@ final class TestBackend implements AutoCloseable {
     volatile AppData.Role role=AppData.Role.STUDENT;
     volatile JsonObject lastBody=new JsonObject();
     volatile JsonObject profileChanges=new JsonObject();
+    volatile String directoryResponse="{\"students\":[],\"total\":0}";
+    volatile JsonObject lastDirectorySearch=new JsonObject();
     volatile JsonObject authMetadata=new JsonObject();
     volatile boolean confirmed=true, expireImmediately=false, rejectMetadata=false;
     volatile boolean sharingUnavailable=false;
@@ -67,6 +69,13 @@ final class TestBackend implements AutoCloseable {
             if(path.equals("/auth/v1/verify")) { reply(ex,200,session().toString()); return; }
             if(path.startsWith("/auth/v1/")) { reply(ex,200,"{}"); return; }
             if(!"Bearer access-token".equals(ex.getRequestHeaders().getFirst("Authorization"))) { reply(ex,401,"{}"); return; }
+            if(path.equals("/rest/v1/rpc/search_students")) {
+                lastDirectorySearch=lastBody.deepCopy();
+                reply(ex,200,directoryResponse);return;
+            }
+            if(path.equals("/rest/v1/rpc/student_shared_work")) {
+                reply(ex,200,"{\"shares\":[],\"total\":0}");return;
+            }
             if(path.equals("/rest/v1/rpc/account_capabilities")) {
                 if(capabilitiesUnavailable){reply(ex,503,"{\"message\":\"Capabilities unavailable\"}");return;}
                 if(capabilitiesResponse!=null){reply(ex,200,capabilitiesResponse);return;}

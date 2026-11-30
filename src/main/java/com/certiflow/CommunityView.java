@@ -3,10 +3,13 @@ package com.certiflow;
 import java.util.List;
 import java.util.Locale;
 import javafx.application.Platform;
+import javafx.scene.Node;
 import javafx.scene.control.Button;
 import javafx.scene.control.ComboBox;
 import javafx.scene.control.Label;
 import javafx.scene.control.TextField;
+import javafx.scene.control.ToggleButton;
+import javafx.scene.control.ToggleGroup;
 import javafx.scene.layout.GridPane;
 import javafx.scene.layout.VBox;
 
@@ -39,10 +42,10 @@ final class CommunityView {
         items.setId("community-items");
         items.setMinWidth(0);
 
-        VBox welcome = Ui.welcome(discover ? "Meet the work behind the potential" : "Explore shared work",
+        VBox welcome = Ui.welcome(discover ? "Meet the work behind the potential" : "Explore people and shared work",
             discover
                 ? "Discover student projects, achievements and shared NOC updates. Follow your curiosity and explore what they are building."
-                : "Projects and application summaries that students have chosen to publish.");
+                : "Find student profiles and explore projects students have chosen to share.");
         if (discover) {
             welcome.getChildren().add(Ui.actions(
                 Ui.secondary("Complete your profile", App::showViewerProfile),
@@ -57,15 +60,28 @@ final class CommunityView {
         tools.getStyleClass().add("collection-tools");
         Label publicationNote = Ui.muted("Work is student-provided. NOC status comes from the original application. Viewing a publication never grants approval or editing access.");
         publicationNote.getStyleClass().add("section-note");
+        StudentDiscoveryView students=new StudentDiscoveryView();
+        VBox work=new VBox(18,tools,feedback,items,publicationNote);work.setMinWidth(0);work.setVisible(false);work.setManaged(false);
+        ToggleButton studentTab=new ToggleButton("Student profiles"),workTab=new ToggleButton("Shared work");
+        studentTab.setId("discover-students-tab");workTab.setId("discover-work-tab");
+        ToggleGroup tabs=new ToggleGroup();studentTab.setToggleGroup(tabs);workTab.setToggleGroup(tabs);studentTab.setSelected(true);
+        studentTab.setOnAction(event->{studentTab.setSelected(true);work.setVisible(false);work.setManaged(false);
+            students.getView().setVisible(true);students.getView().setManaged(true);students.setActive(true);});
+        workTab.setOnAction(event->{workTab.setSelected(true);students.setActive(false);students.getView().setVisible(false);students.getView().setManaged(false);
+            work.setVisible(true);work.setManaged(true);load();});
         view = Ui.page(discover ? "Discover" : "Community", discover ? "Discover" : "Community",
-            welcome, tools, feedback, items, publicationNote);
+            welcome,Ui.actions(studentTab,workTab),students.getView(),work);
 
         search.textProperty().addListener((observable, before, after) -> render());
         filter.valueProperty().addListener((observable, before, after) -> render());
         // Wait until this page is the active root before starting its initial request.
         view.sceneProperty().addListener((observable, before, after) -> {
-            if (after != null) Platform.runLater(() -> {
-                if (view.getScene() != null && view.getScene().getRoot() == view) load();
+            if (after == null) {
+                students.setActive(false);
+                return;
+            }
+            Platform.runLater(() -> {
+                if (studentTab.isSelected() && view.getScene() != null && view.getScene().getRoot() == view) students.setActive(true);
             });
         });
         render();
@@ -96,7 +112,7 @@ final class CommunityView {
                 || category.equals("NOC applications") == publication.sourceKind().equals("NOC"))
             .filter(publication -> (publication.title() + " " + publication.summary() + " "
                 + publication.displayName() + " " + publication.category()).toLowerCase(Locale.ROOT).contains(query))
-            .forEach(publication -> items.getChildren().add(publicationCard(publication)));
+            .forEach(publication -> items.getChildren().add(publicationCard(publication,view)));
 
         int matches = items.getChildren().size();
         resultCount.setText(matches + " of " + publications.size() + " shared publication"
@@ -110,7 +126,7 @@ final class CommunityView {
         }
     }
 
-    private VBox publicationCard(PublicSharing.PublishedItem publication) {
+    static VBox publicationCard(PublicSharing.PublishedItem publication,Node busy) {
         boolean noc = publication.sourceKind().equals("NOC");
         Label title = Ui.title(publication.title());
         title.getStyleClass().add("publication-title");
@@ -131,7 +147,7 @@ final class CommunityView {
             files.getStyleClass().add("publication-files");
             for (PublicSharing.FileItem file : publication.files()) {
                 files.getChildren().add(Ui.secondary("Open " + file.fileName(), () ->
-                    Background.run(view, () -> PublicSharing.download(file), App::openFile,
+                    Background.run(busy, () -> PublicSharing.download(file), App::openFile,
                         error -> Ui.error(error.getMessage()))));
             }
             card.getChildren().add(files);

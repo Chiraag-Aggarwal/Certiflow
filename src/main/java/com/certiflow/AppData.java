@@ -2,6 +2,7 @@ package com.certiflow;
 
 import com.google.gson.*;
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.nio.file.*;
 import java.time.*;
 import java.util.*;
@@ -24,7 +25,12 @@ public final class AppData {
         "Transcript", "Scholarship", "Exam Permission", "Event Participation", "Leave Application", "Research Project", "Other");
     public static final List<String> PROJECT_KINDS = List.of("Project", "Certificate", "Achievement", "Experience", "Document");
     public record User(String id, String username, String name, Role role, String department, String email, String studentNumber,
-        String bio, String skills, String programme, String website, boolean identityVerified) {
+        String bio, String skills, String programme, String website, boolean identityVerified,
+        BigDecimal cgpa, Integer graduationYear, boolean discoveryEnabled) {
+        public User(String id,String username,String name,Role role,String department,String email,String studentNumber,
+            String bio,String skills,String programme,String website,boolean identityVerified) {
+            this(id,username,name,role,department,email,studentNumber,bio,skills,programme,website,identityVerified,null,null,false);
+        }
         public User(String id,String username,String name,Role role,String department,String email,String studentNumber) { this(id,username,name,role,department,email,studentNumber,"","","","",false); }
         public User(String id,String username,String name,Role role,String department,String email) { this(id,username,name,role,department,email,""); }
         public String displayId() { return studentNumber == null || studentNumber.isBlank() ? "Not provided" : studentNumber; }
@@ -46,6 +52,11 @@ public final class AppData {
     public record Conversation(String contactId,String name,Role role,String department,String lastMessage,LocalDateTime lastSentAt,int unreadCount,boolean canSend) {}
     public enum RemarkSource { NOC, PROJECT }
     public record PrivateRemark(String id,String studentId,String authorId,String authorName,String body,LocalDateTime createdAt) {}
+    /** A deliberately public projection: no email, institution ID, private requests or remarks. */
+    public record StudentProfile(String id,String name,String department,String programme,String skills,String bio,String website,
+        BigDecimal cgpa,Integer graduationYear,boolean identityVerified,int sharedCount) {}
+    public record StudentPage(List<StudentProfile> students,int total) {}
+    public record StudentWorkPage(List<PublicSharing.PublishedItem> shares,int total) {}
 
     public List<PrivateRemark> privateRemarks(RemarkSource source,String sourceId,int offset) throws IOException {
         // Load remarks separately from the main snapshots; they never feed public sharing.
@@ -82,12 +93,12 @@ public final class AppData {
     private volatile boolean adminCapabilitiesAvailable;
     private static final Set<String> EXTENSIONS = Set.of("pdf","png","jpg","jpeg","gif","webp","txt");
 
-    public AppData(Path directory) throws IOException { this(directory, loadApi()); }
+    public AppData(Path directory) throws IOException { this(directory, loadApi(directory)); }
     AppData(Path directory, SupabaseApi api) throws IOException {
         this.directory = directory.toAbsolutePath().normalize(); this.api = api;
         Files.createDirectories(this.directory);
     }
-    private static SupabaseApi loadApi() throws IOException { CloudConfig config = CloudConfig.load(); return config == null ? null : new SupabaseApi(config); }
+    private static SupabaseApi loadApi(Path directory) throws IOException { CloudConfig config = CloudConfig.load(); return config == null ? null : new SupabaseApi(config,directory); }
     public boolean configured() { return api != null; }
     private SupabaseApi service() { if (api == null) throw new IllegalStateException("Certiflow is not connected yet. Ask your administrator to finish database setup."); return api; }
     SupabaseApi cloudApi() { requireCurrent(); return service(); }
@@ -96,10 +107,13 @@ public final class AppData {
         return authenticate(email, password);
     }
     public Optional<User> authenticate(String email, String password) throws IOException {
+        return authenticate(email,password,true);
+    }
+    public Optional<User> authenticate(String email, String password,boolean remember) throws IOException {
         logoutLocal();
         email = email(email);
         if (password == null || password.isBlank()) throw new IllegalArgumentException("Enter your email and password.");
-        service().signIn(email,password);
+        service().signIn(email,password,remember);
         try {
             // The verified server profile, not the login form, decides the workspace and role.
             List<User> accounts = readUsers("&id=eq." + UUID.fromString(api.userId()));
@@ -107,6 +121,21 @@ public final class AppData {
             User user = accounts.get(0);
             current = user; refresh(); return Optional.of(current);
         } catch (IOException | RuntimeException ex) { logoutLocal(); throw ex; }
+    }
+    public boolean hasSavedSession() { return api != null && api.hasSavedSession(); }
+    public boolean supportsSavedSession() { return api != null && api.supportsSavedSession(); }
+    public void forgetSavedSession() { if(api != null) api.forgetSavedSession(); }
+    public Optional<User> restoreSession() throws IOException {
+        logoutLocal();
+        if(api == null || !api.restoreSession()) return Optional.empty();
+        try {
+            List<User> accounts=readUsers("&id=eq."+UUID.fromString(api.userId()));
+            if(accounts.size()!=1) throw new IOException("Your account profile is missing. Contact your administrator.");
+            current=accounts.get(0); refresh(); return Optional.of(current);
+        } catch(IOException | RuntimeException error) {
+            // Network failures must not erase a still-valid encrypted device session.
+            logoutLocal(); throw error;
+        }
     }
     public void register(String email, String password, String name, String department, String number) throws IOException {
         register(email,password,name,department,number,Role.STUDENT);
@@ -120,7 +149,7 @@ public final class AppData {
     public void resendConfirmation(String email) throws IOException { service().resendConfirmation(email(email)); }
     public void requestRecovery(String email) throws IOException { service().requestRecovery(email(email)); }
     public void resetPassword(String email,String code,String password) throws IOException { service().resetPassword(email(email),required(code,"Recovery code",12),password(password)); }
-    public void logout() { if (api != null) api.signOut(); logoutLocal(); }
+    public void logout() { try { if (api != null) api.signOut(); } finally { logoutLocal(); } }
     public void logoutLocal() { current = null; users = List.of(); requests = List.of(); portfolios = List.of(); projects = List.of(); contacts = List.of(); canManageAdmins = false; adminCapabilitiesAvailable = false; if (api != null) api.clearSession(); }
     public User currentUser() { return current; }
     public boolean canManageAdmins() { return current != null && current.role() == Role.ADMIN && canManageAdmins; }
@@ -188,11 +217,59 @@ public final class AppData {
         users = users.stream().map(u -> u.id().equals(current.id()) ? current : u).toList(); return current;
     }
     public User updateProfile(String name,String department,String number,String bio,String skills,String programme,String website) throws IOException {
-        User account = requireCurrent();
-        Map<String,Object> body = Map.of("full_name",required(name,"Full name",120),"department",account.role()==Role.VIEWER?optional(department,120):required(department,"Department",120),
-            "student_number",optional(number,80),"bio",optional(bio,1000),"skills",optional(skills,300),"programme",optional(programme,120),"website",webLink(website));
-        current = user(one(service().json("PATCH","/rest/v1/profiles?id=eq." + UUID.fromString(account.id()),body,true)));
-        users = users.stream().map(u -> u.id().equals(current.id()) ? current : u).toList(); return current;
+        return saveProfile(profileFields(name,department,number,bio,skills,programme,website));
+    }
+    public User updateProfile(String name,String department,String number,String bio,String skills,String programme,String website,
+        String cgpa,String graduationYear,boolean discoveryEnabled) throws IOException {
+        Map<String,Object> body=profileFields(name,department,number,bio,skills,programme,website);
+        if(requireCurrent().role()==Role.STUDENT) {
+            body.put("cgpa",StudentFilters.parseCgpa(cgpa));
+            body.put("graduation_year",StudentFilters.parseYear(graduationYear));
+            body.put("discovery_enabled",discoveryEnabled);
+        }
+        return saveProfile(body);
+    }
+    private Map<String,Object> profileFields(String name,String department,String number,String bio,String skills,String programme,String website) {
+        Map<String,Object> body=new LinkedHashMap<>();
+        body.put("full_name",required(name,"Full name",120));
+        body.put("department",requireCurrent().role()==Role.VIEWER?optional(department,120):required(department,"Department",120));
+        body.put("student_number",optional(number,80));
+        body.put("bio",optional(bio,1000));
+        body.put("skills",optional(skills,300));
+        body.put("programme",optional(programme,120));
+        body.put("website",webLink(website));
+        return body;
+    }
+    private User saveProfile(Map<String,Object> fields) throws IOException {
+        String id=UUID.fromString(requireCurrent().id()).toString();
+        current=user(one(service().json("PATCH","/rest/v1/profiles?id=eq."+id,fields,true)));
+        users=users.stream().map(user->user.id().equals(id)?current:user).toList();
+        return current;
+    }
+    public StudentPage searchStudents(String query,StudentFilters filters,int offset) throws IOException {
+        requireCurrent(); Objects.requireNonNull(filters,"Choose filters.");
+        if(offset<0) throw new IllegalArgumentException("Invalid student page.");
+        Map<String,Object> body=new LinkedHashMap<>(filters.parameters());
+        body.put("search_text",optional(query,200)); body.put("page_size",30); body.put("page_offset",offset);
+        JsonObject response=service().json("POST","/rest/v1/rpc/search_students",body,true).getAsJsonObject();
+        List<StudentProfile> students=new ArrayList<>();
+        for(JsonElement value:response.getAsJsonArray("students")) {
+            JsonObject row=value.getAsJsonObject();
+            students.add(new StudentProfile(text(row,"id"),text(row,"full_name"),text(row,"department"),text(row,"programme"),
+                text(row,"skills"),text(row,"bio"),text(row,"website"),decimal(row,"cgpa"),integer(row,"graduation_year"),
+                flag(row,"identity_verified"),row.has("shared_count")?row.get("shared_count").getAsInt():0));
+        }
+        return new StudentPage(List.copyOf(students),response.get("total").getAsInt());
+    }
+    public StudentWorkPage studentSharedWork(String studentId,int offset) throws IOException {
+        requireCurrent(); if(offset<0) throw new IllegalArgumentException("Invalid shared-work page.");
+        JsonObject response=service().json("POST","/rest/v1/rpc/student_shared_work",Map.of("student_id",UUID.fromString(studentId).toString(),
+            "page_size",20,"page_offset",offset),true).getAsJsonObject();
+        List<PublicSharing.PublishedItem> items=new ArrayList<>();
+        for(JsonElement value:response.getAsJsonArray("shares")) {
+            var publication=PublicSharing.parseNullable(value); if(publication!=null)items.add(publication);
+        }
+        return new StudentWorkPage(List.copyOf(items),response.get("total").getAsInt());
     }
     public User setAccountRole(String id,Role role) throws IOException {
         User account = requireAdmin(); String target = UUID.fromString(id).toString();
@@ -364,7 +441,10 @@ public final class AppData {
             offset += page.size();
         }
     }
-    private static User user(JsonObject o) { return new User(text(o,"id"),text(o,"email"),text(o,"full_name"),Role.valueOf(text(o,"role")),text(o,"department"),text(o,"email"),text(o,"student_number"),text(o,"bio"),text(o,"skills"),text(o,"programme"),text(o,"website"),o.has("identity_verified")&&!o.get("identity_verified").isJsonNull()&&o.get("identity_verified").getAsBoolean()); }
+    private static User user(JsonObject o) { return new User(text(o,"id"),text(o,"email"),text(o,"full_name"),Role.valueOf(text(o,"role")),text(o,"department"),text(o,"email"),text(o,"student_number"),text(o,"bio"),text(o,"skills"),text(o,"programme"),text(o,"website"),flag(o,"identity_verified"),decimal(o,"cgpa"),integer(o,"graduation_year"),flag(o,"discovery_enabled")); }
+    private static boolean flag(JsonObject row,String key) { return row.has(key)&&!row.get(key).isJsonNull()&&row.get(key).getAsBoolean(); }
+    private static BigDecimal decimal(JsonObject row,String key) { return row.has(key)&&!row.get(key).isJsonNull()?row.get(key).getAsBigDecimal():null; }
+    private static Integer integer(JsonObject row,String key) { return row.has(key)&&!row.get(key).isJsonNull()?row.get(key).getAsInt():null; }
     private static NocRequest request(JsonObject o) { return new NocRequest(text(o,"id"),text(o,"student_id"),text(o,"student_name"),text(o,"type"),text(o,"reason"),Status.valueOf(text(o,"status")),date(o,"submitted_at"),date(o,"decided_at"),text(o,"decision_note"),text(o,"recipient_id")); }
     private static PortfolioItem portfolio(JsonObject o) { return new PortfolioItem(text(o,"id"),text(o,"student_id"),text(o,"title"),text(o,"file_name"),text(o,"stored_name"),date(o,"added_at"),text(o,"project_id")); }
     private static Project project(JsonObject o) { return new Project(text(o,"id"),text(o,"student_id"),text(o,"title"),text(o,"kind"),text(o,"description"),text(o,"link"),text(o,"recipient_id"),date(o,"created_at")); }

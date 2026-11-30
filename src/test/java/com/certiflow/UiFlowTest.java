@@ -148,11 +148,54 @@ class UiFlowTest {
         await(()->label("noc-feedback").getText().contains("submitted"));
         fx(()->{assertEquals(1,data.requests().size());assertEquals("",control("noc-reason",TextArea.class).getText());return null;});
     }
+    @Test void discoveringStudentsSubmitsTheVisibleFiltersAndCanReturnFromSharedWork() throws Exception {
+        backend.role=AppData.Role.VIEWER;
+        backend.directoryResponse="""
+            {"students":[{"id":"00000000-0000-4000-8000-000000000002","full_name":"Directory student","cgpa":9.42,"graduation_year":2027,"shared_count":0}],"total":1}
+            """;
+        var user=data.authenticate("account0@example.invalid","long-password-test").orElseThrow();
+        fx(()->{App.completeLogin(user);return null;});
+        await(()->containsText(control("student-discovery-cards",GridPane.class),"Directory student"));
+        fx(()->{
+            stage.setWidth(1200);stage.setHeight(800);
+            button("student-discovery-filters").fire();
+            var window=javafx.stage.Window.getWindows().stream().filter(w->w.getScene()!=null&&w.getScene().lookup("#student-filter-apply")!=null).findFirst().orElseThrow();
+            Scene form=window.getScene();
+            try {
+                shareControl(form,"student-filter-min-cgpa",TextField.class).setText("9");
+                shareControl(form,"student-filter-year",TextField.class).setText("2027");
+                shareControl(form,"student-filter-skills",TextField.class).setText("Java");
+                shareControl(form,"student-filter-verified",CheckBox.class).setSelected(true);
+                shareControl(form,"student-filter-apply",Button.class).fire();
+            } finally {window.hide();}
+            return null;
+        });
+        await(()->backend.lastDirectorySearch.has("minimum_cgpa")&&!backend.lastDirectorySearch.get("minimum_cgpa").isJsonNull());
+        assertEquals(9,backend.lastDirectorySearch.get("minimum_cgpa").getAsInt());
+        assertEquals(2027,backend.lastDirectorySearch.get("graduation_year_filter").getAsInt());
+        assertEquals("Java",backend.lastDirectorySearch.get("skill_filter").getAsString());
+        assertTrue(backend.lastDirectorySearch.get("verified_only").getAsBoolean());
+        fx(()->{
+            control("discover-work-tab",ToggleButton.class).fire();
+            assertTrue(control("discover-work-tab",ToggleButton.class).isSelected());
+            control("discover-students-tab",ToggleButton.class).fire();
+            button("student-discovery-clear").fire();return null;
+        });
+        await(()->backend.lastDirectorySearch.get("minimum_cgpa").isJsonNull());
+        assertFalse(backend.lastDirectorySearch.get("verified_only").getAsBoolean());
+    }
+
     @Test void savedProfileUsesRealEmailAndUpdatesName() throws Exception {
         var user=data.authenticate(AppData.Role.STUDENT,"account0@example.invalid","long-password-test").orElseThrow();
-        fx(()->{App.completeLogin(user);App.showStudentProfile();control("profile-name",TextField.class).setText("Updated Account Name");button("profile-save").fire();return null;});
+        fx(()->{App.completeLogin(user);App.showStudentProfile();control("profile-name",TextField.class).setText("Updated Account Name");
+            assertFalse(control("profile-discovery-enabled",CheckBox.class).isSelected());
+            control("profile-discovery-enabled",CheckBox.class).setSelected(true);
+            control("profile-cgpa",TextField.class).setText("9.42");control("profile-graduation-year",TextField.class).setText("2027");
+            button("profile-save").fire();return null;});
         await(()->label("profile-feedback").getText().equals("Profile updated."));
-        fx(()->{assertEquals("Updated Account Name",App.user().name());assertEquals("account0@example.invalid",App.user().email());return null;});
+        fx(()->{assertEquals("Updated Account Name",App.user().name());assertEquals("account0@example.invalid",App.user().email());
+            assertTrue(App.user().discoveryEnabled());assertEquals(new java.math.BigDecimal("9.42"),App.user().cgpa());
+            assertEquals(2027,App.user().graduationYear());return null;});
     }
     @Test void expandedProfileFieldsPersistForEveryRoleWithoutSubmittingProtectedFields() throws Exception {
         for (AppData.Role role : AppData.Role.values()) {
@@ -180,7 +223,8 @@ class UiFlowTest {
                 assertFalse(App.user().identityVerified());assertTrue(label("profile-verification").getText().contains("self-reported"));
                 assertEquals(1.0, control("profile-completion", ProgressBar.class).getProgress());
                 assertEquals(5, stage.getScene().getRoot().lookupAll(".profile-step-complete").size());
-                assertEquals(7,backend.lastBody.size());
+                assertEquals(role==AppData.Role.STUDENT?10:7,backend.lastBody.size());
+                for(String studentField:List.of("cgpa","graduation_year","discovery_enabled"))assertEquals(role==AppData.Role.STUDENT,backend.lastBody.has(studentField));
                 for(String protectedField:List.of("role","email","identity_verified","verified_by","verified_at"))assertFalse(backend.lastBody.has(protectedField));
                 return null;
             });

@@ -31,7 +31,7 @@ Local folders excluded from Git have different purposes. `.tools/` and `lib/` co
 | --- | --- |
 | Startup and navigation | `App`: window, single-instance lock, session routing and back history. |
 | Sign-in and profiles | `LoginView`, `AccountView`, `AuthLayout`: sign-in, signup, verification and recovery. `TeacherProfileView`: shared profile editor for **all** roles despite its historical name. |
-| Data and transport | `AppData`: immutable records, validation, visible-record snapshots and operations. `SupabaseApi`: HTTP, in-memory sessions, token refresh and server errors. `CloudConfig`: public client configuration. `Background`: serialized work off the JavaFX thread. |
+| Data and transport | `AppData`: immutable records, validation, visible-record snapshots and operations. `SupabaseApi`: HTTP, session restoration, token rotation and server errors. `CloudConfig`: public client configuration. `Background`: serialized work off the JavaFX thread. |
 | Student work | `StudentDashboardView`, `StudentNocView`, `StudentPortfolioView`: home, applications and portfolio editing. |
 | Staff work | `TeacherHomeView`, `TeacherDashboardView`, `TeacherHistoryView`, `StaffPortfolioView`: home, review queue, decisions and assigned portfolios. `TeacherStudentListView` and `TeacherReportExportView`: roster and reports. |
 | Account administration | `AccountManagementView`: server-authorized role and identity controls. |
@@ -144,4 +144,4 @@ run.bat
 
 Surefire writes results to `target/surefire-reports`; the Windows helper writes `logs/build.log`. For optional UI snapshots with normal Maven, run `mvn -Dtest=UiFlowTest -Dcertiflow.snapshots=previews/current test`. Snapshots use test fixtures and belong outside the committed source.
 
-Only the project URL and publishable/legacy anon key belong in the client. Keep passwords, session tokens, SMTP credentials and secret/service-role keys out of source, logs and commits. The application retains sessions in memory and rejects privileged client keys. There is no production demo-data seed.
+Only the project URL and publishable/legacy anon key belong in the client. Keep passwords, session tokens, SMTP credentials and secret/service-role keys out of source, logs and commits. Windows protects remembered refresh tokens using the current user's DPAPI key. Android uses the Android Keystore. Both clients fetch the current profile and role when restoring a session and reject privileged client keys. There is no production demo-data seed.
