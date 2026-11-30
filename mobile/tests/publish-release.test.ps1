@@ -4,7 +4,10 @@ $ErrorActionPreference = 'Stop'
 $temporaryRoot = Join-Path ([IO.Path]::GetTempPath()) ('Certiflow-release-tests-' + [guid]::NewGuid())
 $helper = Join-Path $temporaryRoot 'mobile\scripts\publish-android.ps1'
 $global:releaseFixture = @{ commit = ('a' * 40); release = $null; builds = 0; mutations = 0; uploads = 0;
-    failChecksum = $false; dirty = $false; remoteCommit = ('a' * 40); root = $temporaryRoot }
+    failChecksum = $false; dirty = $false; remoteCommit = ('a' * 40); root = $temporaryRoot;
+    hideReleaseReads = 0; incompleteReleaseReads = 0; hideAssetReads = 0; pendingDigestReads = 0;
+    publishLagReads = 0; pendingAsset = ''; sleeps = 0; publications = 0; neverVisible = $false;
+    neverAssetVisible = $false; neverPublishedVisible = $false }
 
 function Assert-Equal($Actual, $Expected, [string]$Message) {
     if ($Actual -ne $Expected) { throw "$Message (expected $Expected; got $Actual)" }
@@ -30,14 +33,43 @@ function global:git {
     }
 }
 function global:node { $global:LASTEXITCODE = 0 }
+function global:Start-Sleep { param([int]$Milliseconds) $global:releaseFixture.sleeps++ }
+function Read-FixtureRelease {
+    if ($null -eq $global:releaseFixture.release -or $global:releaseFixture.neverVisible) { return $null }
+    if ($global:releaseFixture.hideReleaseReads -gt 0) { $global:releaseFixture.hideReleaseReads--; return $null }
+    if ($global:releaseFixture.incompleteReleaseReads -gt 0) {
+        $global:releaseFixture.incompleteReleaseReads--
+        return @{ id = 123; tag_name = 'android-v1.1.0' }
+    }
+    $result = $global:releaseFixture.release | ConvertTo-Json -Depth 8 | ConvertFrom-Json
+    if ($global:releaseFixture.hideAssetReads -gt 0 -or $global:releaseFixture.neverAssetVisible) {
+        if ($global:releaseFixture.hideAssetReads -gt 0) { $global:releaseFixture.hideAssetReads-- }
+        $result.assets = @($result.assets | Where-Object name -ne $global:releaseFixture.pendingAsset)
+    } elseif ($global:releaseFixture.pendingDigestReads -gt 0) {
+        $global:releaseFixture.pendingDigestReads--
+        foreach ($asset in $result.assets) {
+            if ($asset.name -eq $global:releaseFixture.pendingAsset) { $asset.digest = $null; $asset.state = 'starter' }
+        }
+    }
+    if ($global:releaseFixture.publishLagReads -gt 0 -or $global:releaseFixture.neverPublishedVisible) {
+        if ($global:releaseFixture.publishLagReads -gt 0) { $global:releaseFixture.publishLagReads-- }
+        $result.draft = $true
+    }
+    return $result
+}
 function global:gh {
     $global:LASTEXITCODE = 0
     $a = $args
     if ($a[0] -eq 'api') {
         if ($a[1] -eq 'user') { return 'Chiraag-Aggarwal' }
         if ($a -contains 'repos/Chiraag-Aggarwal/Certiflow/releases?per_page=100') {
-            if ($null -eq $global:releaseFixture.release) { return '[[]]' }
-            return ('[[' + ($global:releaseFixture.release | ConvertTo-Json -Depth 8 -Compress) + ']]')
+            $observed = Read-FixtureRelease
+            if ($null -eq $observed) { return '[[]]' }
+            # The match may be on a later page. This also catches accidental flattening.
+            return ('[[],[' + ($observed | ConvertTo-Json -Depth 8 -Compress) + ']]')
+        }
+        if ($a[1] -eq 'repos/Chiraag-Aggarwal/Certiflow/releases/123') {
+            return (Read-FixtureRelease | ConvertTo-Json -Depth 8 -Compress)
         }
         throw "Unexpected fake gh api call: $a"
     }
@@ -48,11 +80,18 @@ function global:gh {
     }
     $global:releaseFixture.mutations++
     if ($a[1] -eq 'create') {
-        $global:releaseFixture.release = @{ tag_name = 'android-v1.1.0'; draft = $true; prerelease = $false; target_commitish = $global:releaseFixture.commit; assets = @() }
+        $global:releaseFixture.release = @{ id = 123; tag_name = 'android-v1.1.0'; draft = $true; prerelease = $false; target_commitish = $global:releaseFixture.commit; assets = @() }
+        $global:releaseFixture.hideReleaseReads = 2
+        $global:releaseFixture.incompleteReleaseReads = 1
         return 'Draft created'
     }
     if ($a[1] -eq 'edit') {
-        if ($a -contains '--draft=false') { $global:releaseFixture.release.draft = $false }
+        if ($a -contains '--draft=false') {
+            $global:releaseFixture.publications++
+            if ($global:releaseFixture.release.assets.Count -ne 2 -or $global:releaseFixture.hideAssetReads -or $global:releaseFixture.pendingDigestReads) { throw 'Publication happened before both assets were visible and verified' }
+            $global:releaseFixture.release.draft = $false
+            $global:releaseFixture.publishLagReads = 2
+        }
         return 'Release edited'
     }
     if ($a[1] -eq 'upload') {
@@ -61,7 +100,10 @@ function global:gh {
         if ($a -contains '--clobber') { throw 'Clobber must never be used' }
         $global:releaseFixture.uploads++
         $global:releaseFixture.release.assets += @{ name = [IO.Path]::GetFileName($path); size = (Get-Item -LiteralPath $path).Length;
-            digest = 'sha256:' + (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() }
+            digest = 'sha256:' + (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant(); state = 'uploaded' }
+        $global:releaseFixture.pendingAsset = [IO.Path]::GetFileName($path)
+        $global:releaseFixture.hideAssetReads = 2
+        $global:releaseFixture.pendingDigestReads = 1
         return 'Asset uploaded'
     }
     throw "Unexpected fake gh release call: $a"
@@ -107,6 +149,9 @@ $global:LASTEXITCODE = 0
     Assert-Equal $global:releaseFixture.builds 2 'Retry reuses the exact tested APK'
     Assert-Equal $global:releaseFixture.uploads 2 'Retry uploads only the missing checksum'
     Assert-Equal $global:releaseFixture.release.draft $false 'Verified draft publishes'
+    Assert-Equal $global:releaseFixture.publications 1 'Publication is never retried'
+    Assert-Equal $global:releaseFixture.publishLagReads 0 'Success waits for publication to become visible'
+    if ($global:releaseFixture.sleeps -lt 11) { throw 'Expected bounded polling for delayed draft, assets, digest and publication.' }
     $before = $global:releaseFixture.mutations
     Assert-Fails { & $helper } 'already public'
     Assert-Equal $global:releaseFixture.mutations $before 'Public releases never change'
@@ -120,9 +165,27 @@ $global:LASTEXITCODE = 0
     $global:releaseFixture.dirty = $false
     $global:releaseFixture.remoteCommit = 'b' * 40
     Assert-Fails { & $helper } 'Push the reviewed current branch'
-    Write-Output 'PASS: release check-only, tested draft retry, immutable public assets, checksum mismatch, dirty source and unpushed source guards.'
+    $global:releaseFixture.remoteCommit = 'a' * 40
+    $global:releaseFixture.release = $null
+    $global:releaseFixture.neverVisible = $true
+    $beforeUploads = $global:releaseFixture.uploads
+    $beforePublications = $global:releaseFixture.publications
+    Assert-Fails { & $helper } 'did not confirm.*polling window'
+    Assert-Equal $global:releaseFixture.uploads $beforeUploads 'Missing draft metadata never permits uploads'
+    Assert-Equal $global:releaseFixture.publications $beforePublications 'Missing draft metadata never permits publication'
+    $global:releaseFixture.neverVisible = $false
+    $global:releaseFixture.neverAssetVisible = $true
+    Assert-Fails { & $helper } 'did not confirm.*polling window'
+    Assert-Equal $global:releaseFixture.uploads ($beforeUploads + 1) 'A delayed asset is uploaded only once'
+    Assert-Equal $global:releaseFixture.publications $beforePublications 'Unconfirmed assets prevent publication'
+    $global:releaseFixture.neverAssetVisible = $false
+    $global:releaseFixture.neverPublishedVisible = $true
+    Assert-Fails { & $helper } 'did not confirm.*polling window'
+    Assert-Equal $global:releaseFixture.publications ($beforePublications + 1) 'Publication is issued once even if its read remains stale'
+    Assert-Equal $global:releaseFixture.release.draft $false 'The test must not falsely report success when publication cannot be observed'
+    Write-Output 'PASS: release retries, delayed draft/asset/digest/publication visibility, bounded failure, immutable assets and source guards.'
 } finally {
-    foreach ($name in @('git', 'gh', 'node')) { Remove-Item -LiteralPath "Function:\$name" -ErrorAction SilentlyContinue }
+    foreach ($name in @('git', 'gh', 'node', 'Start-Sleep')) { Remove-Item -LiteralPath "Function:\$name" -ErrorAction SilentlyContinue }
     Remove-Variable -Name releaseFixture -Scope Global -ErrorAction SilentlyContinue
     $resolved = [IO.Path]::GetFullPath($temporaryRoot)
     $parent = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())

@@ -32,18 +32,38 @@ function Assert-CleanSource {
     if ((Invoke-Git @('rev-parse', 'HEAD')) -ne $script:sourceCommit) { throw 'The current source changed during release preparation.' }
 }
 function Read-Release {
+    if ($script:releaseId -gt 0) {
+        return (Invoke-Gh @('api', "repos/$repository/releases/$script:releaseId") | ConvertFrom-Json)
+    }
     # Authenticated release listings include drafts even before their tag exists.
-    # Read complete metadata here; /releases/tags/... can miss those draft refs.
+    # Once visible, use its stable ID rather than depending on list/index freshness.
     $pages = Invoke-Gh @('api', '--paginate', '--slurp', "repos/$repository/releases?per_page=100") | ConvertFrom-Json
     foreach ($page in $pages) {
-        foreach ($row in $page) { if ($row.tag_name -eq $script:tag) { return $row } }
+        foreach ($row in $page) {
+            if ($null -ne $row -and $row.PSObject.Properties['tag_name'] -and $row.tag_name -eq $script:tag) {
+                if ($row.PSObject.Properties['id'] -and $row.id -gt 0) { $script:releaseId = [long]$row.id }
+                return $row
+            }
+        }
     }
     return $null
 }
-function Assert-MatchingDraft($Release) {
-    if (-not $Release.draft) { throw "Release $script:tag is already public. Increase versionCode/versionName for changes; public assets are never overwritten." }
+function Test-ReleaseMetadata($Release) {
+    if ($null -eq $Release) { return $false }
+    foreach ($name in @('id', 'tag_name', 'draft', 'prerelease', 'target_commitish', 'assets')) {
+        if (-not $Release.PSObject.Properties[$name]) { return $false }
+    }
+    return $Release.id -gt 0 -and $Release.draft -is [bool] -and $Release.prerelease -is [bool] -and $null -ne $Release.assets
+}
+function Assert-MatchingRelease($Release) {
+    if (-not (Test-ReleaseMetadata $Release)) { throw 'GitHub has not returned complete release metadata yet. Check the draft and retry; no assets were overwritten.' }
+    if ($Release.tag_name -ne $script:tag) { throw 'GitHub returned a different release tag; publication stopped.' }
     if ($Release.prerelease) { throw 'The existing draft is a prerelease. Resolve it explicitly before publishing a stable update.' }
     if ($Release.target_commitish -ne $script:sourceCommit) { throw 'The existing draft does not target this exact source commit.' }
+}
+function Assert-MatchingDraft($Release) {
+    Assert-MatchingRelease $Release
+    if (-not $Release.draft) { throw "Release $script:tag is already public. Increase versionCode/versionName for changes; public assets are never overwritten." }
 }
 function Assert-Asset($Asset, [string]$Path) {
     $hash = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -51,12 +71,45 @@ function Assert-Asset($Asset, [string]$Path) {
         throw "Existing asset $($Asset.name) does not match the tested local file. Nothing was overwritten. Use a new version or review the draft manually."
     }
 }
+function Wait-Release([string[]]$AssetPaths = @(), [switch]$Published, [switch]$ExactAssets) {
+    # GitHub may acknowledge creation/upload/publication before reads converge.
+    # Poll reads only; never retry a mutation or mistake missing metadata for success.
+    $lastReadError = ''
+    for ($attempt = 0; $attempt -lt 12; $attempt++) {
+        $observed = $null
+        try { $observed = Read-Release; $lastReadError = '' } catch { $lastReadError = $_.Exception.Message }
+        if (Test-ReleaseMetadata $observed) {
+            Assert-MatchingRelease $observed
+            if (-not $Published -and -not $observed.draft) { Assert-MatchingDraft $observed }
+            $ready = $true
+            foreach ($path in $AssetPaths) {
+                $matching = @($observed.assets | Where-Object name -eq ([IO.Path]::GetFileName($path)))
+                if ($matching.Count -gt 1) { throw 'The draft contains duplicate assets; review it manually.' }
+                if ($matching.Count -eq 0) { $ready = $false; continue }
+                $asset = $matching[0]
+                if (-not $asset.PSObject.Properties['digest'] -or -not $asset.digest -or
+                    -not $asset.PSObject.Properties['size'] -or
+                    ($asset.PSObject.Properties['state'] -and $asset.state -ne 'uploaded')) { $ready = $false; continue }
+                Assert-Asset $asset $path
+            }
+            if ($ExactAssets) {
+                $names = @($AssetPaths | ForEach-Object { [IO.Path]::GetFileName($_) })
+                if (@($observed.assets | Where-Object { $_.name -notin $names }).Count) { throw 'The draft contains unexpected assets. Review it before publishing.' }
+                if (@($observed.assets).Count -ne $AssetPaths.Count) { $ready = $false }
+            }
+            if ($ready -and (!$Published -or -not $observed.draft)) { return $observed }
+        }
+        if ($attempt -lt 11) { Start-Sleep -Milliseconds 2500 }
+    }
+    throw "GitHub did not confirm the required release state and asset checks within the polling window. Check https://github.com/$repository/releases/tag/$script:tag before retrying. No assets were overwritten. $lastReadError"
+}
 
 Push-Location $projectRoot
 try {
     foreach ($command in @('git', 'gh', 'node')) {
         if (-not (Get-Command $command -ErrorAction SilentlyContinue)) { throw "Install $command and put it on PATH. See mobile/README.md." }
     }
+    $script:releaseId = 0
     $script:sourceCommit = Invoke-Git @('rev-parse', 'HEAD')
     Assert-CleanSource
     $branch = Invoke-Git @('branch', '--show-current')
@@ -152,22 +205,19 @@ try {
     } else {
         Invoke-Gh @('release', 'edit', $script:tag, '--repo', $repository, '--notes-file', $notesPath) | Out-Null
     }
+    $release = Wait-Release
     foreach ($path in @($apk, $checksum)) {
-        $release = Read-Release
         Assert-MatchingDraft $release
         $matching = @($release.assets | Where-Object name -eq ([IO.Path]::GetFileName($path)))
         if ($matching.Count -gt 1) { throw 'The draft contains duplicate assets; review it manually.' }
-        if ($matching.Count -eq 1) { Assert-Asset $matching[0] $path }
-        else { Invoke-Gh @('release', 'upload', $script:tag, $path, '--repo', $repository) | Out-Null }
+        if ($matching.Count -eq 0) { Invoke-Gh @('release', 'upload', $script:tag, $path, '--repo', $repository) | Out-Null }
+        $release = Wait-Release -AssetPaths @($path)
     }
-    $release = Read-Release
+    $release = Wait-Release -AssetPaths @($apk, $checksum) -ExactAssets
     Assert-MatchingDraft $release
-    if (@($release.assets).Count -ne 2) { throw 'The draft contains unexpected assets. Review it before publishing.' }
-    foreach ($path in @($apk, $checksum)) { Assert-Asset ($release.assets | Where-Object name -eq ([IO.Path]::GetFileName($path))) $path }
     Assert-CleanSource
     Invoke-Gh @('release', 'edit', $script:tag, '--repo', $repository, '--draft=false', '--latest') | Out-Null
-    $published = Read-Release
-    if ($published.draft) { throw 'GitHub still reports a draft; check the release page before retrying.' }
+    $published = Wait-Release -AssetPaths @($apk, $checksum) -ExactAssets -Published
     Write-Output "Published: https://github.com/$repository/releases/tag/$script:tag"
 } finally {
     Pop-Location
